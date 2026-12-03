@@ -1,0 +1,43 @@
+{
+  "name": "@marquee/mme",
+  "version": "0.1.0-alpha.2",
+  "description": "Marquee Media Engine: framework-independent browser media engine (MSE hardware path, WebCodecs, WASM software decoders, WebGPU rendering, subtitles).",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./*": {
+      "types": "./dist/types/*.d.ts",
+      "import": "./dist/*.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "vite build && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "mediabunny": "^1.65.2",
+    "@mediabunny/ac3": "^1.65.2",
+    "@mediabunny/dts": "^1.65.2",
+    "@mediabunny/truehd": "^1.65.2",
+    "@mediabunny/flac-encoder": "^1.65.2",
+    "jassub": "^2.5.38"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}

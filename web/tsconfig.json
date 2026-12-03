@@ -1,7 +1,11 @@
 {
   "compilerOptions": {
     "target": "ES2021",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "module": "ESNext",
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
@@ -12,7 +16,28 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "noEmit": true,
-    "types": ["vite/client"]
+    "types": [
+      "vite/client"
+    ],
+    "paths": {
+      "@marquee/mme": [
+        "../mme/sdk/src/index.ts"
+      ],
+      "@marquee/mme/*": [
+        "../mme/sdk/src/*"
+      ],
+      "mediabunny": [
+        "./node_modules/mediabunny"
+      ],
+      "@mediabunny/*": [
+        "./node_modules/@mediabunny/*"
+      ],
+      "jassub": [
+        "./node_modules/jassub"
+      ]
+    }
   },
-  "include": ["src"]
+  "include": [
+    "src"
+  ]
 }

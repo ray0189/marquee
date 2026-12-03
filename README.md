@@ -1,5 +1,8 @@
 # Marquee
 
+> **Private alpha build `v0.1.0-alpha.1`** with the experimental Marquee Media Engine (MME). See
+> [docs/MME.md](docs/MME.md). Not for publication.
+
 A private, invite-only streaming site for your [TorBox](https://torbox.app) account. Friends get a personal link
 instead of an account. They browse a Netflix-style catalogue (from TMDB), press play, and Marquee finds a cached
 release, plays it in the browser and remembers where they got to. Your TorBox key stays on your server.

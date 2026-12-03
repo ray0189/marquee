@@ -1,7 +1,9 @@
 FROM node:20.20-alpine AS build
-WORKDIR /app
+# The app imports the MME SDK from ../mme/sdk (source), so it sits beside the app in the build.
+WORKDIR /app/web
 COPY web/package.json web/package-lock.json* ./
 RUN npm ci --no-audit --no-fund
+COPY mme/sdk /app/mme/sdk
 COPY web/ ./
 ARG APP_NAME=Marquee
 ENV VITE_APP_NAME=$APP_NAME
@@ -9,4 +11,4 @@ RUN sed -i "s/\"Marquee\"/\"$APP_NAME\"/g" public/manifest.webmanifest && npm ru
 
 FROM caddy:2.11-alpine
 COPY deploy/Caddyfile /etc/caddy/Caddyfile
-COPY --from=build /app/dist /srv
+COPY --from=build /app/web/dist /srv

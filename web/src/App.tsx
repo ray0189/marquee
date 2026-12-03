@@ -31,6 +31,8 @@ function Protected() {
     api<{ label: string }>("/api/me")
       .then(async (m) => {
         await refreshUrlToken(); // before any page builds an EventSource or subtitle URL
+        // MME (alpha): on by default for the profiles listed in @marquee/mme/flags (a device's own choice still wins)
+        await import("@marquee/mme/flags").then((f) => f.applyProfile(m.label)).catch(() => undefined);
         setLabel(m.label);
       })
       .catch(() => nav("/no-access", { replace: true }));

@@ -2,6 +2,9 @@ import type { PlayResult } from "../types";
 import { canDirectPlay, containerNative, nativeAudio } from "./compat";
 import { device } from "./device";
 import { RemuxSession, RemuxUnsupported, remuxSupported } from "./remux";
+import { mmeEnabled } from "@marquee/mme/flags";
+import { MmeUnsupported } from "@marquee/mme/errors";
+import type { EngineSession } from "@marquee/mme/types";
 
 /**
  * Decide HOW this device plays a file, from what is really inside it (not the release name):
@@ -15,7 +18,7 @@ export type Stage = "direct" | "remux" | "hls";
 export interface Plan {
   stage: Stage;
   src?: string;
-  session?: RemuxSession;
+  session?: EngineSession;
   /** Short human reason, shown under the player. */
   note: string;
 }
@@ -23,9 +26,25 @@ export interface Plan {
 const shortContainer = (mime: string) => (mime.includes("matroska") ? "mkv" : mime.includes("webm") ? "webm" : mime.includes("quicktime") ? "mov" : mime.includes("mp4") ? "mp4" : mime.includes("mp2t") ? "ts" : "");
 const upper = (c: string) => ({ eac3: "E-AC-3", ac3: "AC-3", dtshd: "DTS-HD", truehd: "TrueHD" }[c] ?? c.toUpperCase());
 
-async function openSession(sources: string[], startAt: number, lang: string): Promise<RemuxSession | null> {
+/** The experimental engine (MME) when it's switched on, falling back to the legacy remux on the same URL if the
+ *  engine itself can't start (no WASM, worker blocked). A file the engine can't play fails the same way in both. */
+async function openEngine(src: string, startAt: number, lang: string): Promise<EngineSession> {
+  if (mmeEnabled()) {
+    try {
+      const { MmeSession } = await import("@marquee/mme/session");
+      return await MmeSession.open(src, startAt, lang);
+    } catch (e) {
+      if (e instanceof MmeUnsupported) throw new RemuxUnsupported(e.message); // the file, not the engine
+      if (e instanceof RemuxUnsupported) throw e;
+      console.warn("[mme] engine unavailable, using the legacy remux", e);
+    }
+  }
+  return RemuxSession.open(src, startAt, lang);
+}
+
+async function openSession(sources: string[], startAt: number, lang: string): Promise<EngineSession | null> {
   for (const src of sources) {
-    const opening = RemuxSession.open(src, startAt, lang);
+    const opening = openEngine(src, startAt, lang);
     const late = new Promise<null>((r) => setTimeout(() => r(null), 14000));
     try {
       const s = await Promise.race([opening, late]);
@@ -78,7 +97,7 @@ export async function planFile(res: PlayResult, startAt: number, lang: string, o
     return v.ok ? { stage: "direct", src: res.url, note: "" } : { stage: "hls", note: `${v.reason ?? "Not playable here"}, so TorBox converts it` };
   }
 
-  let session: RemuxSession | null = null;
+  let session: EngineSession | null = null;
   try {
     session = await openSession(sources, startAt, lang);
   } catch (e) {

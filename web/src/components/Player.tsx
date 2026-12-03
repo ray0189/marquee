@@ -10,7 +10,11 @@ import { epLabel, fmtSize } from "../lib/format";
 import { boostOn, boostState, wakeBoost } from "../lib/boost";
 import { HlsWarmer } from "../lib/hlsWarm";
 import { planFile, type Plan, type Stage } from "../lib/plan";
-import { audioScore, RemuxSession, remuxSupported, warmRemux } from "../lib/remux";
+import { audioScore, remuxSupported, warmRemux } from "../lib/remux";
+import { diagnostics, installDiagnostics } from "@marquee/mme/diagnostics";
+import type { EngineSession } from "@marquee/mme/types";
+import { MME_VERSION, mmeEnabled } from "@marquee/mme/flags";
+import { useMmeSubtitle } from "../lib/useMmeSubtitle";
 import { PlayerControls, type AudioOption } from "./PlayerControls";
 import type { AudioTrack, MediaType, PlayResult, Release, SubtitleTrack } from "../types";
 
@@ -68,7 +72,7 @@ export function Player(p: Props) {
   const [waited, setWaited] = useState(0);
   const [mismatch, setMismatch] = useState<string | null>(null);
   const autoLang = useRef(false);
-  const remux = useRef<RemuxSession | null>(null);
+  const remux = useRef<EngineSession | null>(null);
   const [remuxAudios, setRemuxAudios] = useState<{ label: string; lang: string; copy: boolean }[]>([]);
   const dev = device();
   const dropRemux = () => {
@@ -78,6 +82,7 @@ export function Player(p: Props) {
   };
 
   useEffect(() => warmRemux(), []);
+  useEffect(() => (installDiagnostics(), () => diagnostics.detach()), []);
   const t0 = useRef(Date.now());
   const [startMs, setStartMs] = useState<number | null>(null);
   const resumeAt = useRef(p.resume);
@@ -156,6 +161,7 @@ export function Player(p: Props) {
     setStartMs(null);
 
     let cancelled = false;
+    let settled = false; // this run handed the player a source (or failed)
     setReady(null);
     setError(null);
     setShowNext(false);
@@ -196,10 +202,15 @@ export function Player(p: Props) {
         if (res && !cancelled) setReady(res);
       } catch (e) {
         if (!cancelled) fail(e);
+      } finally {
+        settled = !cancelled;
       }
     })();
     return () => {
       cancelled = true;
+      // Cancelled before it finished (the source list updated mid-start, or React re-ran the effect): let the next
+      // run start again instead of returning early on "already started", which left "Preparing the stream…" up.
+      if (!settled && startedFor.current === key) startedFor.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.type, p.id, p.season, p.episode, p.hash, p.waitForRelease, p.release, playReq, fail, realise]);
@@ -378,6 +389,9 @@ export function Player(p: Props) {
     };
   }, [save]);
 
+  // MME: the picked subtitle track, once shifted, is fetched once and retimed on the device (null = server copy).
+  const localSub = useMmeSubtitle(subs.find((s) => s.label === subPick) ?? null, subShift, withSession);
+
   const bg = img(p.backdrop, "w780");
   const audios = ready?.audios ?? [];
   // One audio list for the panel, whichever method is playing.
@@ -393,6 +407,21 @@ export function Player(p: Props) {
     : ready.mode === "hls"
     ? audios.map((a, i) => ({ value: a.index ?? i, label: audioLabel(a, i), selected: (audio ?? audios[0]?.index ?? 0) === (a.index ?? i) }))
     : [];
+  // Which engine is really playing (confirms MME vs the legacy remux).
+  const eng = remux.current;
+  const engineLabel = !ready
+    ? ""
+    : ready.mode === "remux" && eng?.engine === "mme"
+    ? (() => {
+        const st = eng.stats?.();
+        const path = st?.backend === "libav" ? `FFmpeg${st.transcode ? `, ${st.transcode.from} → H.264` : ""}` : "fast path";
+        return `MME ${MME_VERSION} (${path})`;
+      })()
+    : ready.mode === "remux"
+    ? `Legacy remux${mmeEnabled() ? " (MME couldn't start)" : ""}`
+    : ready.mode === "direct"
+    ? "Direct play (browser)"
+    : "TorBox transcode (HLS)";
   const methodLabel = ready ? (ready.mode === "direct" ? "Direct play" : ready.mode === "remux" ? "Browser remux" : "Transcoded by TorBox") : "";
 
   return (
@@ -466,6 +495,8 @@ export function Player(p: Props) {
             }}
             onProviderSetup={(provider) => {
               if (remux.current && isVideoProvider(provider)) remux.current.bind(provider.video);
+              const vid = (provider as { video?: unknown }).video;
+              if (vid instanceof HTMLVideoElement) diagnostics.attach(vid, { mode: ready.mode, session: remux.current, startedAt: performance.now() - (Date.now() - t0.current) });
             }}
             onProviderChange={(provider) => {
               if (isHLSProvider(provider)) {
@@ -551,16 +582,10 @@ export function Player(p: Props) {
             }}
           >
             <MediaProvider>
-              {subs.map((s) => (
-                <Track
-                  key={`${s.id}:${subShift}`}
-                  src={withSession(subShift ? `${s.url}&shift=${subShift}` : s.url)}
-                  kind="subtitles"
-                  label={s.label}
-                  lang={s.lang}
-                  default={s.label === subPick}
-                />
-              ))}
+              {subs.map((s) => {
+                const src = localSub?.id === s.id ? localSub.url : withSession(subShift ? `${s.url}&shift=${subShift}` : s.url);
+                return <Track key={`${s.id}:${src}`} src={src} kind="subtitles" label={s.label} lang={s.lang} default={s.label === subPick} />;
+              })}
             </MediaProvider>
             <PlayerControls
               subShift={subShift}
@@ -612,6 +637,7 @@ export function Player(p: Props) {
                   {ready.note && <p className="text-bone">{ready.note}</p>}
                   <p className="break-all">{ready.file.name}{ready.file.size > 0 && <> · {fmtSize(ready.file.size)}</>}</p>
                   {startMs !== null && <p>Started in {(startMs / 1000).toFixed(1)}s</p>}
+                  <p>Engine: {engineLabel}</p>
                   <p>
                     {dev.label} · screen up to {dev.maxRes >= 2160 ? "4K" : `${dev.maxRes}p`} · {dev.hevc ? "HEVC" : "no HEVC"} · {dev.mse ? "browser remux available" : "no browser remux"} · {[dev.audio.ac3 && "AC-3", dev.audio.eac3 && "E-AC-3"].filter(Boolean).join(" + ") || "no Dolby audio"} · {dev.hdr ? "HDR display" : "SDR display"}
                   </p>

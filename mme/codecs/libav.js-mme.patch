@@ -1,0 +1,98 @@
+diff --git a/funcs.json b/funcs.json
+index 3d08864..52450ff 100644
+--- a/funcs.json
++++ b/funcs.json
+@@ -170,6 +170,15 @@
+                 "type"
+             ]],
+             ["AVCodecParameters", [
++                "block_align",
++                "bits_per_coded_sample",
++                "bits_per_raw_sample",
++                "frame_size",
++                "initial_padding",
++                "trailing_padding",
++                "seek_preroll",
++                "video_delay",
++                "field_order",
+                 "bit_rate",
+                 "channel_layoutmask",
+                 "channels",
+diff --git a/mk/ffmpeg.mk b/mk/ffmpeg.mk
+index 3954800..3472fe3 100644
+--- a/mk/ffmpeg.mk
++++ b/mk/ffmpeg.mk
+@@ -8,7 +8,7 @@ FFMPEG_CONFIG=--prefix=/opt/ffmpeg \
+ 	--enable-cross-compile \
+ 	--disable-x86asm --disable-inline-asm \
+ 	--disable-runtime-cpudetect \
+-	--cc=emcc --cxx=em++ --ranlib=emranlib \
++	--cc=emcc --cxx=em++ --ar=emar --nm=emnm --ranlib=emranlib \
+ 	--disable-doc \
+ 	--disable-stripping \
+ 	--disable-programs \
+diff --git a/mk/ffmpeg.mk.m4 b/mk/ffmpeg.mk.m4
+index 1af8a31..b852700 100644
+--- a/mk/ffmpeg.mk.m4
++++ b/mk/ffmpeg.mk.m4
+@@ -8,7 +8,7 @@ FFMPEG_CONFIG=--prefix=/opt/ffmpeg \
+ 	--enable-cross-compile \
+ 	--disable-x86asm --disable-inline-asm \
+ 	--disable-runtime-cpudetect \
+-	--cc=emcc --cxx=em++ --ranlib=emranlib \
++	--cc=emcc --cxx=em++ --ar=emar --nm=emnm --ranlib=emranlib \
+ 	--disable-doc \
+ 	--disable-stripping \
+ 	--disable-programs \
+diff --git a/src/b-avcodec.c b/src/b-avcodec.c
+index 5de8c05..164fe19 100644
+--- a/src/b-avcodec.c
++++ b/src/b-avcodec.c
+@@ -135,6 +135,16 @@ B(enum AVColorTransferCharacteristic, color_trc)
+ B(enum AVColorSpace, color_space)
+ B(enum AVChromaLocation, chroma_location)
+ B(int, sample_rate)
++/* MME: fields needed to open decoders in another libav.js instance (WMA, Cook, ATRAC, ADPCM, PCM) */
++B(int, block_align)
++B(int, bits_per_coded_sample)
++B(int, bits_per_raw_sample)
++B(int, frame_size)
++B(int, initial_padding)
++B(int, trailing_padding)
++B(int, seek_preroll)
++B(int, video_delay)
++B(enum AVFieldOrder, field_order)
+ 
+ #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 30, 100)
+ B(AVPacketSideData *, coded_side_data)
+diff --git a/src/p-avfcbridge.in.js b/src/p-avfcbridge.in.js
+index a68fd63..5afad7e 100644
+--- a/src/p-avfcbridge.in.js
++++ b/src/p-avfcbridge.in.js
+@@ -162,6 +162,15 @@ var ff_copyout_codecpar = Module.ff_copyout_codecpar = function(codecpar) {
+         profile: AVCodecParameters_profile(codecpar),
+         sample_rate: AVCodecParameters_sample_rate(codecpar),
+         width: AVCodecParameters_width(codecpar),
++        block_align: AVCodecParameters_block_align(codecpar),
++        bits_per_coded_sample: AVCodecParameters_bits_per_coded_sample(codecpar),
++        bits_per_raw_sample: AVCodecParameters_bits_per_raw_sample(codecpar),
++        frame_size: AVCodecParameters_frame_size(codecpar),
++        initial_padding: AVCodecParameters_initial_padding(codecpar),
++        trailing_padding: AVCodecParameters_trailing_padding(codecpar),
++        seek_preroll: AVCodecParameters_seek_preroll(codecpar),
++        video_delay: AVCodecParameters_video_delay(codecpar),
++        field_order: AVCodecParameters_field_order(codecpar),
+         extradata: ff_copyout_codecpar_extradata(codecpar),
+         coded_side_data: ff_copyout_side_data(
+             AVCodecParameters_coded_side_data(codecpar),
+@@ -189,7 +198,9 @@ var ff_copyin_codecpar = Module.ff_copyin_codecpar = function(codecparPtr, codec
+         "bit_rate", "channel_layoutmask", "channels", "chroma_location",
+         "codec_id", "codec_tag", "codec_type", "color_primaries", "color_range",
+         "color_space", "color_trc", "format", "height", "level", "profile",
+-        "sample_rate", "width"
++        "sample_rate", "width", "block_align", "bits_per_coded_sample",
++        "bits_per_raw_sample", "frame_size", "initial_padding", "trailing_padding",
++        "seek_preroll", "video_delay", "field_order"
+     ].forEach(function(key) {
+         if (key in codecpar)
+             CAccessors["AVCodecParameters_" + key + "_s"](codecparPtr, codecpar[key]);

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <title>MME Benchmark</title>
+    <style>
+      :root { color-scheme: dark; --bg: #0d0d0f; --fg: #e8e6e1; --mute: #9a968d; --line: #2a2a2e; --bad: #ff8a7a; }
+      body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font: 13px/1.5 ui-sans-serif, system-ui, sans-serif; }
+      h1 { font-size: 16px; margin: 0 0 4px; }
+      #caps, #log { white-space: pre-wrap; color: var(--mute); font: 11px/1.5 ui-monospace, Menlo, monospace; }
+      .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+      select, input, button { background: #1a1a1e; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit; max-width: 100%; }
+      button { cursor: pointer; }
+      #stage { margin: 10px 0; max-width: 960px; }
+      #results { overflow-x: auto; }
+      table { border-collapse: collapse; font: 11px ui-monospace, Menlo, monospace; }
+      th, td { border-bottom: 1px solid var(--line); padding: 3px 6px; text-align: left; white-space: nowrap; }
+      tr.bad td { color: var(--bad); }
+    </style>
+  </head>
+  <body>
+    <h1>Marquee Media Engine · benchmark</h1>
+    <div id="caps">loading…</div>
+    <div class="row">
+      <select id="file"></select>
+      <input id="url" placeholder="or paste a media URL" size="34" />
+      <input id="local" type="file" accept="video/*,.mkv" />
+    </div>
+    <div class="row">
+      <label><input type="checkbox" name="engine" value="native" checked /> native</label>
+      <label><input type="checkbox" name="engine" value="legacy" checked /> legacy remux</label>
+      <label><input type="checkbox" name="engine" value="mme" checked /> MME</label>
+      <label>seconds <input id="secs" type="number" value="20" min="5" style="width: 64px" /></label>
+      <button id="run">Run selected</button>
+      <button id="runall">Run all files</button>
+      <button id="decode">WebCodecs decode test</button>
+      <button id="json">Download JSON</button>
+    </div>
+    <div id="stage"></div>
+    <div id="results"></div>
+    <div id="log"></div>
+    <script type="module" src="/src/bench/bench.ts"></script>
+  </body>
+</html>

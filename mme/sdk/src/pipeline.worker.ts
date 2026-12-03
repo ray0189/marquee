@@ -1,0 +1,357 @@
+/// <reference lib="webworker" />
+/**
+ * MME pipeline worker: all demuxing, packet copying, audio decoding (WebCodecs + WASM decoders) and fragmented-MP4
+ * muxing happens here, off the main thread, so the UI and the <video> never compete with media processing.
+ * The main thread only owns the MediaSource (iOS has no MediaSource in workers) and appends what we send.
+ *
+ * Flow control: each lane runs only while the main thread says so (`pace`), based on the Rust planner's targets.
+ */
+import type { Conversion, EncodedPacket, EncodedPacketSink, EncodedVideoPacketSource, Input, InputAudioTrack, InputVideoTrack, Output } from "mediabunny";
+import type { ToMain, ToWorker, LaneKind } from "./protocol";
+import type { LibavBackend } from "./libav-backend";
+
+declare const self: DedicatedWorkerGlobalScope;
+
+let mb: typeof import("mediabunny");
+let input: Input | null = null;
+let video: InputVideoTrack | null = null;
+let tracks: InputAudioTrack[] = [];
+let audioCodecs: string[] = [];
+let encoder: "aac" | "flac" | null = null;
+
+/** Bytes sent to the main thread but not yet appended, per lane. Production stops above this, so a fast network
+ *  can't pile up hundreds of MB in the main thread's queue between pacing ticks. */
+let maxInflight = 8 * 1024 * 1024;
+
+interface LaneRun {
+  gen: number;
+  run: boolean;
+  inflight: number;
+  /** Bytes allowed by the last pace message, and sent since. */
+  budget: number;
+  sent: number;
+  wake: (() => void) | null;
+  stop: (() => Promise<void>) | null;
+}
+const lanes: Record<LaneKind, LaneRun> = {
+  video: { gen: 0, run: true, inflight: 0, budget: Infinity, sent: 0, wake: null, stop: null },
+  audio: { gen: 0, run: true, inflight: 0, budget: Infinity, sent: 0, wake: null, stop: null },
+};
+
+/** Injected failures (diagnostics / tests only): thrown inside the lane's loop like a real error. */
+const faults: Partial<Record<LaneKind, string>> = {};
+const checkFault = (k: LaneKind) => {
+  const f = faults[k];
+  if (f) {
+    delete faults[k];
+    throw new Error(f);
+  }
+};
+
+const post = (m: ToMain, transfer: Transferable[] = []) => self.postMessage(m, transfer);
+const alive = (k: LaneKind, gen: number) => lanes[k].gen === gen;
+let tracing = false; // only with the diagnostics overlay on: keeps the console quiet in normal use
+const trace = (msg: string) => tracing && post({ t: "trace", msg });
+
+/** Wait until the main thread lets this lane run (or the lane is replaced). */
+function gate(k: LaneKind, gen: number): Promise<void> | void {
+  const l = lanes[k];
+  if ((l.run && l.inflight < maxInflight && l.sent < l.budget) || l.gen !== gen) return;
+  return new Promise((r) => {
+    l.wake = r;
+  });
+}
+
+function send(k: LaneKind, gen: number, data: Uint8Array, until: number) {
+  if (!alive(k, gen)) return;
+  const copy = data.slice(); // the muxer may reuse its buffer
+  lanes[k].inflight += copy.byteLength;
+  lanes[k].sent += copy.byteLength;
+  post({ t: "chunk", lane: k, gen, data: copy.buffer, until }, [copy.buffer]);
+}
+
+const errMsg = (e: unknown) => String((e as Error)?.message ?? e);
+
+async function open(src: string | Blob) {
+  mb = await import("mediabunny");
+  const t0 = performance.now();
+  input = new mb.Input({
+    source:
+      typeof src === "string"
+        ? new mb.UrlSource(src, { parallelism: 6, maxCacheSize: 160 * 1024 * 1024, getRetryDelay: (n) => (n < 4 ? 0.6 * (n + 1) : null) })
+        : new mb.BlobSource(src),
+    formats: mb.ALL_FORMATS,
+  });
+  video = await input.getPrimaryVideoTrack();
+  if (!video) return post({ t: "probe", ok: false, reason: "No video track" });
+  const [codec, container, duration, width, height, hdr] = await Promise.all([
+    video.getCodecParameterString().then((c) => c ?? ""),
+    input.getMimeType().catch(() => ""),
+    input.getDurationFromMetadata().then((d) => d ?? input!.computeDuration()),
+    video.getDisplayWidth().catch(() => 0),
+    video.getDisplayHeight().catch(() => 0),
+    video.hasHighDynamicRange().catch(() => false),
+  ]);
+  // Frame rate from the first ~120 packets (cheap: packet headers only).
+  const fps = await video
+    .computePacketStats(120)
+    .then((s) => s.averagePacketRate)
+    .catch(() => 0);
+  tracks = await input.getAudioTracks();
+  const audio = await Promise.all(
+    tracks.map(async (t) => ({
+      codec: (await t.getCodec()) ?? "",
+      cps: (await t.getCodecParameterString()) ?? "",
+      name: t.name ?? "",
+      lang: t.languageCode ?? "",
+      channels: t.numberOfChannels || 2,
+    })),
+  );
+  audioCodecs = audio.map((a) => a.codec);
+  post({ t: "probe", ok: true, codec, container: container.split(";")[0].trim(), duration, width, height, fps, hdr, audio, ms: performance.now() - t0 });
+}
+
+async function prepare(copyable: boolean[], aacMse: boolean, flacMse: boolean) {
+  const need = (c: string) => audioCodecs.some((codec, i) => !copyable[i] && codec === c);
+  await Promise.all([
+    need("ac3") || need("eac3") ? import("@mediabunny/ac3").then((m) => m.registerAc3Decoder()) : null,
+    need("dts") ? import("@mediabunny/dts").then((m) => m.registerDtsDecoder()) : null,
+    need("truehd") ? import("@mediabunny/truehd").then((m) => m.registerTrueHdDecoder()) : null,
+  ]);
+  const decodable = await Promise.all(tracks.map((t, i) => (copyable[i] ? true : t.canDecode().catch(() => false))));
+  if (decodable.some((d, i) => d && !copyable[i])) {
+    if (typeof AudioEncoder !== "undefined" && aacMse && (await mb.canEncodeAudio("aac").catch(() => false))) encoder = "aac";
+    else if (flacMse) {
+      (await import("@mediabunny/flac-encoder")).registerFlacEncoder();
+      encoder = "flac";
+    }
+  }
+  post({ t: "prepared", decodable, encoder });
+}
+
+function newOutput(k: LaneKind, gen: number, untilRef: { v: number }) {
+  return new mb.Output({
+    format: new mb.Mp4OutputFormat({ fastStart: "fragmented", minimumFragmentDuration: 1 }),
+    target: new mb.StreamTarget(new WritableStream({ write: (chunk) => send(k, gen, chunk.data, untilRef.v) }), { chunked: false }),
+  });
+}
+
+/**
+ * Video lane: copy the packets untouched (the browser's hardware decoder does the work). The file's own key-frame
+ * marks are trusted (Blu-ray encodes are open-GOP), and leading frames of the first group are dropped.
+ */
+async function startVideo(gen: number, at: number) {
+  const sink: EncodedPacketSink = new mb.EncodedPacketSink(video!);
+  const first = (await sink.getKeyPacket(at)) ?? (await sink.getFirstKeyPacket());
+  if (!first) throw new Error("unsupported: no key frame to start from");
+  if (!alive("video", gen)) return;
+  const base = first.timestamp;
+  post({ t: "started", lane: "video", gen, offset: base });
+  const until = { v: 0 };
+  const output: Output = newOutput("video", gen, until);
+  const source: EncodedVideoPacketSource = new mb.EncodedVideoPacketSource((await video!.getCodec())!);
+  output.addVideoTrack(source);
+  await output.start();
+  lanes.video.stop = () => output.cancel().catch(() => undefined);
+  const meta = { decoderConfig: (await video!.getDecoderConfig()) ?? undefined };
+  let n = 0;
+  let firstGop = true;
+  for await (const p of sink.packets(first) as AsyncIterable<EncodedPacket>) {
+    if (!alive("video", gen)) return;
+    if (firstGop && p.timestamp < base) continue;
+    if (p.type === "key" && p !== first && p.timestamp > base) firstGop = false;
+    if (n++ % 12 === 0) {
+      checkFault("video");
+      await gate("video", gen);
+      if (!alive("video", gen)) return;
+    }
+    until.v = p.timestamp;
+    await source.add(p.clone({ timestamp: p.timestamp - base }), n === 1 ? meta : undefined);
+  }
+  if (!alive("video", gen)) return;
+  await output.finalize();
+  post({ t: "done", lane: "video", gen });
+}
+
+/** Audio lane: copied when the browser plays it, else decoded here and re-encoded (AAC, or FLAC via WASM), stereo. */
+async function startAudio(gen: number, at: number, index: number, copy: boolean, duration: number) {
+  trace(`audio start gen=${gen} at=${at.toFixed(1)}`);
+  post({ t: "started", lane: "audio", gen, offset: at });
+  const until = { v: at };
+  const output = newOutput("audio", gen, until);
+  const wanted = tracks[index];
+  const conversion: Conversion = await mb.Conversion.init({
+    input: input!,
+    output,
+    trim: { start: at },
+    video: { discard: true },
+    audio: (t: InputAudioTrack) =>
+      t === wanted ? (copy ? {} : { codec: encoder!, ...(encoder === "flac" ? { sampleFormat: "s16" as const } : {}), numberOfChannels: 2 }) : { discard: true },
+    subtitle: { discard: true },
+    showWarnings: false,
+  } as never);
+  trace(`audio conversion ready gen=${gen}`);
+  if (!conversion.isValid) throw new Error("unsupported: audio conversion not possible in this browser");
+  if (!alive("audio", gen)) return void conversion.cancel().catch(() => undefined);
+  lanes.audio.stop = () => conversion.cancel().catch(() => undefined);
+  let step = 2;
+  let rel = 0;
+  for (;;) {
+    await gate("audio", gen);
+    if (!alive("audio", gen)) return;
+    checkFault("audio");
+    rel += step;
+    until.v = at + rel;
+    await (conversion as unknown as { execute(o: { until: number }): Promise<void> }).execute({ until: rel });
+    step = Math.min(20, step * 2);
+    if ((conversion as unknown as { state: string }).state === "done" || rel > duration - at + 30) break;
+  }
+  if (!alive("audio", gen)) return;
+  post({ t: "done", lane: "audio", gen });
+}
+
+async function stopLane(k: LaneKind) {
+  trace(`stop ${k}`);
+  const l = lanes[k];
+  l.gen++;
+  l.wake?.();
+  l.wake = null;
+  const s = l.stop;
+  l.stop = null;
+  await s?.();
+  trace(`stopped ${k}`);
+}
+
+/** FFmpeg backend for files the main demuxer can't read or the browser can't decode (see libav-backend.ts). */
+let libavBackend: LibavBackend | null = null;
+
+async function openLibav(m: Extract<ToWorker, { t: "open" }>) {
+  mb ??= await import("mediabunny");
+  libavBackend?.stop();
+  await libavBackend?.dispose();
+  libavBackend = null;
+  input = null;
+  const { LibavBackend } = await import("./libav-backend");
+  try {
+    const { backend, probe } = await LibavBackend.open(m.src, { mb, post, gate, alive, send, trace }, { aacMse: !!m.aacMse, flacMse: !!m.flacMse, copyVideo: m.copyVideo ?? [] });
+    libavBackend = backend;
+    post(probe, (probe.fonts ?? []) as Transferable[]);
+  } catch (e) {
+    post({ t: "probe", ok: false, reason: errMsg(e) });
+  }
+}
+
+async function reset() {
+  // Stop the lanes first: that wakes any loop waiting on its pacing gate, so the FFmpeg backend can finish its run
+  // (disposing first deadlocked a reused worker: the run never woke, so every later message queued behind it).
+  await Promise.all([stopLane("video"), stopLane("audio")]);
+  libavBackend?.stop();
+  await libavBackend?.dispose();
+  libavBackend = null;
+  try {
+    input?.dispose();
+  } catch {
+    /* already disposed */
+  }
+  input = null;
+  video = null;
+  tracks = [];
+  audioCodecs = [];
+  encoder = null;
+  for (const k of ["video", "audio"] as const) {
+    delete faults[k];
+    lanes[k].inflight = 0;
+    lanes[k].run = true;
+    lanes[k].budget = Infinity;
+    lanes[k].sent = 0;
+  }
+}
+
+// Flow-control messages act at once (lanes run concurrently); everything else runs in order, so a reused worker's
+// reset always finishes before the next file is opened.
+let queue: Promise<void> = Promise.resolve();
+self.onmessage = (ev: MessageEvent<ToWorker>) => {
+  const m = ev.data;
+  if (m.t === "pace" || m.t === "ack" || m.t === "fault" || m.t === "config") return void handle(m);
+  queue = queue.then(() => handle(m));
+};
+
+async function handle(m: ToWorker) {
+  try {
+    switch (m.t) {
+      case "open":
+        if (m.backend === "libav") await openLibav(m);
+        else {
+          libavBackend?.stop();
+          await libavBackend?.dispose();
+          libavBackend = null;
+          await open(m.src);
+        }
+        break;
+      case "prepare":
+        await prepare(m.copyable, m.aacMse, m.flacMse);
+        break;
+      case "start": {
+        await stopLane(m.lane);
+        const l = lanes[m.lane];
+        l.gen = m.gen;
+        l.run = true;
+        l.inflight = 0;
+        l.budget = Infinity;
+        l.sent = 0;
+        if (libavBackend) {
+          libavBackend.start(m.lane, m.gen, m.at, m.lane === "audio" ? m.audioIndex : 0);
+          break;
+        }
+        const run = m.lane === "video" ? startVideo(m.gen, m.at) : startAudio(m.gen, m.at, m.audioIndex, m.copy, m.duration);
+        run.catch((e) => {
+          if (alive(m.lane, m.gen) && !/cancel/i.test(errMsg(e))) post({ t: "error", lane: m.lane, gen: m.gen, message: errMsg(e) });
+        });
+        break;
+      }
+      case "config":
+        maxInflight = m.maxInflight;
+        tracing = m.trace;
+        break;
+      case "ack":
+      case "pace": {
+        const l = lanes[m.lane];
+        if (l.gen !== m.gen) break;
+        if (m.t === "ack") l.inflight = Math.max(0, l.inflight - m.bytes);
+        else {
+          l.run = m.run;
+          if (m.budget !== undefined) {
+            l.budget = m.budget;
+            l.sent = 0;
+          }
+        }
+        if (l.run && l.inflight < maxInflight && l.sent < l.budget && l.wake) {
+          const w = l.wake;
+          l.wake = null;
+          w();
+        }
+        break;
+      }
+      case "stop":
+        await stopLane(m.lane);
+        post({ t: "stopped", lane: m.lane });
+        break;
+      case "fault":
+        faults[m.lane] = m.message;
+        break;
+      case "warm":
+        mb ??= await import("mediabunny");
+        break;
+      case "reset":
+        await reset();
+        post({ t: "reset-done" });
+        break;
+      case "dispose":
+        await reset();
+        self.close();
+        break;
+    }
+  } catch (e) {
+    post({ t: "error", lane: "lane" in m ? (m as { lane: LaneKind }).lane : null, gen: "gen" in m ? (m as { gen: number }).gen : -1, message: errMsg(e) });
+  }
+}

@@ -38,11 +38,9 @@ const mseOk = (type: string): boolean => {
   return !!M && M.isTypeSupported(type);
 };
 
-export function msConstructor(): typeof MediaSource | undefined {
-  const g = globalThis as unknown as { ManagedMediaSource?: typeof MediaSource; MediaSource?: typeof MediaSource };
-  return g.ManagedMediaSource ?? g.MediaSource;
-}
-export const isManagedMse = () => !!(globalThis as unknown as { ManagedMediaSource?: unknown }).ManagedMediaSource && !(globalThis as unknown as { MediaSource?: unknown }).MediaSource;
+// Shared with the MME SDK (one copy).
+import { msConstructor } from "@marquee/mme/platform";
+export { isManagedMse, msConstructor } from "@marquee/mme/platform";
 
 /** Can this browser play this exact codec string (video or audio) in MP4, by either route? */
 export const supports = (mime: string): boolean => can(mime) || mseOk(mime);

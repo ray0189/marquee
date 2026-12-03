@@ -9,18 +9,16 @@
  */
 import type { Conversion, Input, InputAudioTrack } from "mediabunny";
 import { isManagedMse, msConstructor } from "./device";
+import { mmeEnabled } from "@marquee/mme/flags";
 
 export class RemuxUnsupported extends Error {}
 
-export interface RemuxAudio {
-  index: number;
-  label: string;
-  lang: string;
-  codec: string;
-  copy: boolean; // false => converted in the browser (see `out`)
-  out: "aac" | "flac" | null; // codec used when converting
-  channels: number; // of the source track; 7.1 (TrueHD/Atmos, DTS-HD MA) is mixed down when converted
-}
+// Shared with the MME SDK (one copy): audio track scoring and the track types.
+export { audioScore } from "@marquee/mme/audio";
+import { audioScore } from "@marquee/mme/audio";
+import type { MmeAudio, TrackInfo } from "@marquee/mme/types";
+export type { TrackInfo };
+export type RemuxAudio = MmeAudio;
 
 const COPY_OK = new Set(["aac", "mp3", "opus", "flac"]);
 // How far ahead to keep converted: as much as fits in a memory budget at this file's real bitrate, between
@@ -29,8 +27,13 @@ const COPY_OK = new Set(["aac", "mp3", "opus", "flac"]);
 // matter, not seconds.
 const BUFFER_MIN = 60;
 const BUFFER_MAX = 600;
-const MEM_BUDGET = (/iPhone|iPad|Android/i.test(navigator.userAgent) ? 80 : 140) * 1024 * 1024;
-const BUFFER_BEHIND = 30;
+// Desktop 120 MB: Chrome caps buffered video at ~150 MB, and aiming at 140 MB hit that cap on 4K files
+// ("SourceBuffer is full", then a fall back to the TorBox transcode).
+const MEM_BUDGET = (/iPhone|iPad|Android/i.test(navigator.userAgent) ? 80 : 120) * 1024 * 1024;
+// Kept behind the playhead (for short rewinds): about 15 MB, 5-30 s depending on the bitrate. A flat 30 s was ~42 MB
+// of 4K, which with the data ahead went over Chrome's ~150 MB video cap: Chrome then evicted data itself, sometimes
+// just ahead of the playhead, and playback stalled on the hole.
+const BEHIND_BYTES = 15 * 1024 * 1024;
 
 /** Desktop and Android: MediaSource. iPhone (iOS 17.1+): ManagedMediaSource, same idea with the OS in charge of buffering. */
 export const remuxSupported = () => {
@@ -40,41 +43,23 @@ export const remuxSupported = () => {
 const msTypeOk = (t: string) => !!msConstructor()?.isTypeSupported(t);
 
 /** Start loading the conversion code before it's needed (called when the watch page opens). */
-// Track names that mean "the original / English" in the languages release groups commonly label in.
-const ORIGINAL = /\b(original|orig)\b|оригинал|originale/i;
-const ENGLISH = /\benglish\b|\beng\b|английск|anglais|inglés|englisch/i;
-
-/** How well a track fits the viewer: a matching language tag first, then names that say so, since many releases
- *  tag every track with the release's language or leave them untagged. */
-export function audioScore(a: { lang: string; label: string }, preferredLang: string): number {
-  const want = preferredLang.slice(0, 2);
-  const tag = a.lang ? langIso3to2(a.lang) || a.lang.slice(0, 2) : "";
-  let s = 0;
-  if (tag === want) s += 4;
-  if (want === "en" && ENGLISH.test(a.label)) s += 5; // the name beats a wrong tag
-  if (ORIGINAL.test(a.label)) s += 2;
-  if (/commentary|комментар/i.test(a.label)) s -= 6;
-  return s;
-}
-
 export function warmRemux() {
   if (!remuxSupported()) return;
+  if (mmeEnabled()) {
+    // MME runs mediabunny in its own worker (this main-thread copy is only its fallback): start that worker now.
+    void import("@marquee/mme/workers").then((w) => w.prewarmWorker());
+    return;
+  }
   void import("mediabunny").catch(() => undefined);
   // The AC-3 decoder (~1.2 MB) is fetched in open() only when a file actually has AC-3 audio; preloading it
   // here made every play on Chrome/Firefox download it while competing with the first video bytes.
-}
-
-export interface TrackInfo {
-  codec: string;
-  lang: string;
-  label: string;
-  decodable: boolean;
 }
 
 const OUT_CPS = { aac: "mp4a.40.2", flac: "flac" } as const;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class RemuxSession {
+  readonly engine = "legacy" as const;
   readonly url: string;
   duration = 0;
   /** What the file really contains (not what the release name says). */
@@ -230,10 +215,13 @@ export class RemuxSession {
   private lastTrim = 0;
   private onTime = () => {
     const v = this.video;
-    if (!v || !this.lanes.length || v.currentTime - this.lastTrim < 20) return;
+    if (!v || !this.lanes.length || Math.abs(v.currentTime - this.lastTrim) < 5) return;
     this.lastTrim = v.currentTime;
-    const cut = v.currentTime - BUFFER_BEHIND;
-    if (cut > 1) for (const l of this.lanes) if (l.sb && !l.sb.updating) l.chain = l.chain.then(() => this.removeRange(l, 0, cut)).catch(() => undefined);
+    for (const l of this.lanes) {
+      const behind = l.rate ? Math.max(5, Math.min(30, BEHIND_BYTES / l.rate)) : 30;
+      const cut = v.currentTime - behind;
+      if (cut > 1 && l.sb && !l.sb.updating) l.chain = l.chain.then(() => this.removeRange(l, 0, cut)).catch(() => undefined);
+    }
   };
 
   /** Playable at t: every lane has data there (the <video> reports the overlap of all its buffers). */
@@ -529,15 +517,18 @@ export class RemuxSession {
         // room, rather than giving up (which would drop to TorBox's slower transcode).
         l.appended -= data.byteLength;
         l.squeeze = Math.max(0.25, l.squeeze * 0.7);
-        for (let i = 0; i < 60 && !this.dead; i++) {
+        // Only time spent playing counts towards giving up: while paused nothing can free space, and a viewer who
+        // pauses with a full buffer must not be sent to the transcode.
+        for (let waited = 0; waited < 60 && !this.dead; ) {
           const t = this.video?.currentTime ?? 0;
-          await this.removeRange(l, 0, Math.max(0, t - 5));
+          if (t > 5) await this.removeRange(l, 0, t - 5);
           try {
             return await this.append(l, data, false);
           } catch (e2) {
             if ((e2 as DOMException)?.name !== "QuotaExceededError") throw e2;
             l.appended -= data.byteLength;
             await sleep(1000);
+            if (this.video && !this.video.paused) waited++;
           }
         }
       }
@@ -603,6 +594,3 @@ class Lane {
   stop: (() => Promise<void>) | null = null; // the video lane's own copy pipeline (no Conversion)
   constructor(readonly kind: "av" | "video" | "audio") {}
 }
-
-const ISO3: Record<string, string> = { eng: "en", ita: "it", fra: "fr", fre: "fr", deu: "de", ger: "de", spa: "es", por: "pt", rus: "ru", jpn: "ja", kor: "ko", zho: "zh", chi: "zh", ara: "ar", hin: "hi", nld: "nl", dut: "nl", pol: "pl", tur: "tr", swe: "sv" };
-const langIso3to2 = (l: string) => ISO3[l.toLowerCase()] ?? l.slice(0, 2).toLowerCase();
