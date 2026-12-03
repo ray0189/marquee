@@ -323,3 +323,19 @@ async def audit_log(limit: int = 100, before: int | None = None, db: AsyncSessio
         q = q.where(AuditEvent.id < before)
     return [{"id": e.id, "at": iso(e.at), "actor": e.actor, "action": e.action, "target": e.target, "ip": e.ip, "detail": e.detail}
             for e in (await db.execute(q)).scalars()]
+# --- portable migration backup ---------------------------------------------------
+class BackupRequest(BaseModel):
+    password: str = Field(min_length=12, max_length=200)
+
+
+@router.post("/backup/export")
+async def portable_export(body: BackupRequest, request: Request):
+    from ..portable_backup import export_backup
+    try:
+        await limiter.acquire(redis, f"backup:{request.client.host if request.client else 'local'}", 3, 60_000)
+    except limiter.RateLimited:
+        raise HTTPException(429, {"code": "SLOW_DOWN", "message": "Try again in a minute."})
+    try:
+        return await export_backup(body.password)
+    except ValueError as exc:
+        raise HTTPException(400, {"code": "BACKUP_FAILED", "message": str(exc)})

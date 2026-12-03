@@ -210,3 +210,20 @@ Layout:
 ## License
 
 [MIT](LICENSE). Use it, change it, share it.
+
+
+## Portable migration backup (experimental)
+
+Open **Admin → Backup & Restore**, enter a unique password of at least 12 characters and download the encrypted JSON file. It contains database-stored invite links, devices, watch history, settings (including encrypted database-stored API keys), and the signing secret. It does not include environment-only credentials, Docker configuration, Cloudflare tokens, Redis/Meili caches or browser-local settings. Store the password separately. Existing nightly backups are unchanged.
+
+To migrate, use the same Marquee version and a **fresh** Docker Compose project with empty volumes. Configure the new environment separately, including domain names and any environment-only API keys. Do not set SESSION_SECRET; the restored secret will be stored in appdata. Do not start the web, API, worker, or backup service before restoring. Place the downloaded file in the project directory as `migration.json`.
+
+```sh
+docker compose build api
+docker compose up -d --wait postgres redis meili
+docker compose run --rm --no-deps -v "$PWD/migration.json:/restore.json:ro" api python -m app.portable_backup restore /restore.json
+docker compose up -d
+```
+
+Enter the backup password and type RESTORE when prompted. Restore refuses nonempty databases and incompatible schemas. Keep the original installation and backup until the new installation is verified. If a restore is interrupted, discard the fresh destination volumes and retry; do not use a partially restored destination. If the hostname changes, update the public watch URL in Admin → Keys and share the new hostname with users. Existing sessions can survive when the hostname and browser cookies/storage are unchanged. Cache and search indexes rebuild; restore does not copy raw Docker volumes. Never run the restore command against a live installation. The 32 MiB encrypted export limit is intended for small installations; use the existing database dump method for larger ones.
+
