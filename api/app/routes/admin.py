@@ -287,3 +287,21 @@ async def keys_status():
         "torbox": {"set": bool(tb), "last4": tb[-4:] if tb else "", "source": "admin" if await store.get("torbox_key") else ("env" if tb else "")},
         "tmdb": {"set": bool(tm), "last4": tm[-4:] if tm else "", "source": "admin" if await store.get("tmdb_key") else ("env" if tm else "")},
     }
+
+
+# --- portable migration backup ---------------------------------------------------
+class BackupRequest(BaseModel):
+    password: str = Field(min_length=12, max_length=200)
+
+
+@router.post("/backup/export")
+async def portable_export(body: BackupRequest, request: Request):
+    from ..portable_backup import export_backup
+    try:
+        await limiter.acquire(redis, f"backup:{request.client.host if request.client else 'local'}", 3, 60_000)
+    except limiter.RateLimited:
+        raise HTTPException(429, {"code": "SLOW_DOWN", "message": "Try again in a minute."})
+    try:
+        return await export_backup(body.password)
+    except ValueError as exc:
+        raise HTTPException(400, {"code": "BACKUP_FAILED", "message": str(exc)})
