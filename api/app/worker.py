@@ -4,7 +4,8 @@ import asyncio
 import logging
 import time
 
-from . import library, search, tmdb, torbox
+from . import library, search, tmdb
+from .providers.errors import ProviderError
 from .config import cfg
 from .db import init_db
 from .rds import redis
@@ -18,7 +19,7 @@ async def library_loop() -> None:
         try:
             res = await library.sync()
             log.info("library sync: %s", res)
-        except torbox.TorBoxError as e:
+        except ProviderError as e:  # TorBoxError is a ProviderError
             log.warning("library sync skipped: %s", e)
         except Exception:  # noqa: BLE001
             log.exception("library sync failed")

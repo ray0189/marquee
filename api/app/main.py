@@ -5,13 +5,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import http, torbox
+from .providers.errors import ProviderError
 from .db import init_db
 from .rds import redis
 from .security import COOKIE, MAX_AGE, is_https
 from . import logsafe
 
 logsafe.install()
-from .routes import admin, setup, watch
+from .routes import admin, playback_api, providers_admin, setup, watch
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -38,7 +39,9 @@ def _warn_weak_defaults() -> None:
 
 app = FastAPI(title="Marquee", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.include_router(watch.router, prefix="/api")
+app.include_router(playback_api.router, prefix="/api")
 app.include_router(setup.router, prefix="/api/admin/setup")
+app.include_router(providers_admin.router, prefix="/api/admin/providers")
 app.include_router(admin.router, prefix="/api/admin")
 
 
@@ -70,3 +73,31 @@ async def torbox_error(request: Request, exc: torbox.TorBoxError):
     if isinstance(exc, torbox.TorBoxAuthError):
         return JSONResponse(status_code=503, content={"detail": {"code": exc.code, "message": "The server's TorBox key isn't working. Tell the owner."}})
     return JSONResponse(status_code=502, content={"detail": {"code": exc.code, "message": exc.detail or "TorBox returned an error."}})
+
+
+@app.exception_handler(ProviderError)
+async def provider_error(request: Request, exc: ProviderError):
+    """Every other provider (TorBox keeps its handler above: the more specific class wins)."""
+    label = _provider_label(exc.provider)
+    if exc.kind == "rate_limited":
+        return JSONResponse(status_code=429, content={"detail": {"code": exc.code, "message": "Busy right now, try again in a moment."}})
+    if exc.kind == "auth":
+        return JSONResponse(status_code=503, content={"detail": {"code": exc.code, "message": f"The server's {label} key isn't working. Tell the owner."}})
+    if exc.kind == "not_cached":
+        return JSONResponse(status_code=409, content={"detail": {"code": "NOT_CACHED", "message": f"This source isn't cached on {label}. Pick another one."}})
+    if exc.kind == "quota":
+        return JSONResponse(status_code=503, content={"detail": {"code": exc.code, "message": f"The {label} account has hit a limit. Try another source or later."}})
+    if exc.kind == "not_found":
+        return JSONResponse(status_code=404, content={"detail": {"code": exc.code, "message": exc.detail or f"{label} doesn't have that file."}})
+    if exc.kind == "unsupported":
+        return JSONResponse(status_code=409, content={"detail": {"code": exc.code, "message": f"{label} can't do that. Try another source."}})
+    return JSONResponse(status_code=502, content={"detail": {"code": exc.code, "message": exc.detail or f"{label} returned an error."}})
+
+
+def _provider_label(name: str) -> str:
+    from .providers import registry
+
+    try:
+        return registry.get(name).label
+    except KeyError:
+        return "provider"

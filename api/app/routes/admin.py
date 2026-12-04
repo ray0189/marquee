@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import audit, devices as devs, library, limiter, search, settings_store as store, torbox
 from ..config import cfg
+from ..providers.errors import ProviderError
 from ..db import get_db
 from ..deps import _admin_fail, require_admin
 from ..http import client
@@ -44,6 +45,11 @@ async def status(db: AsyncSession = Depends(get_db)):
         except torbox.TorBoxError as e:
             return {"configured": True, "ok": False, "error": e.detail or e.code}
 
+    async def providers() -> list[dict]:
+        from ..providers import registry
+
+        return [await registry.status(p) for p in registry.all_providers().values()]
+
     async def indexers() -> list[dict]:
         out = []
         for ix in await store.indexers():
@@ -52,15 +58,16 @@ async def status(db: AsyncSession = Depends(get_db)):
         return out
 
     now = time.time()
-    t, ixs, lib, docs, used_min, used_hour, plays = await asyncio.gather(
+    t, ixs, lib, docs, used_min, used_hour, plays, pvs = await asyncio.gather(
         tb(), indexers(), library.stats(), search.count(),
         limiter.usage(redis, "tb:min", 60_000), limiter.usage(redis, "tb:add", 3_600_000),
-        redis.zcount("plays", now - 600, "+inf"),
+        redis.zcount("plays", now - 600, "+inf"), providers(),
     )
     total = (await db.execute(select(func.count()).select_from(Link))).scalar_one()
     active = (await db.execute(select(func.count()).select_from(Link).where(Link.revoked_at.is_(None)))).scalar_one()
     return {
         "torbox": t,
+        "providers": pvs,
         "limits": {"minute": {"used": used_min, "limit": cfg.limit_per_min}, "hour": {"used": used_hour, "limit": cfg.limit_adds_per_hour}},
         "library": lib, "plays_10m": plays, "links": {"active": active, "total": total},
         "indexers": ixs, "tmdb": {"configured": bool(await store.tmdb_key())}, "search": {"documents": docs},
@@ -78,8 +85,8 @@ def _mask(email: str) -> str:
 async def sync_library():
     try:
         return await library.sync()
-    except torbox.TorBoxError as e:
-        raise HTTPException(502, {"code": e.code, "message": e.detail or "TorBox error"})
+    except ProviderError as e:  # TorBoxError included
+        raise HTTPException(502, {"code": e.code, "message": e.detail or ("TorBox error" if e.provider == "torbox" else "Provider error")})
 
 
 # --- links ------------------------------------------------------------------------

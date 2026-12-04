@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import audit, devices, limiter, playback, resolver, search, subtitles, tmdb, torbox
 from ..logsafe import public_error
 from ..config import cfg
+from ..providers import registry
 from ..db import get_db
 from ..deps import LinkInfo, _link_state, require_link
 from ..models import History, Link, iso, utcnow
@@ -510,7 +511,7 @@ async def media(sig: str, request: Request):
     # round trip per hop before the first byte.
     url = await redis.get(fk) or await redis.get(ck)
     if not url:
-        url = await torbox.request_dl_raw(tid, fid, None)
+        url = await registry.get("torbox").download_url(tid, fid, None)  # /api/media handles are TorBox's
         await redis.setex(ck, 480, url)
     headers = {"Range": request.headers["range"]} if "range" in request.headers else {}
     c = client()
