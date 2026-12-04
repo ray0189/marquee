@@ -19,4 +19,5 @@ USER marquee
 
 EXPOSE 8000
 ENTRYPOINT ["/srv/docker-entrypoint.sh"]
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--no-access-log"]
+# WEB_CONCURRENCY (compose: API_WORKERS) sets the worker count; 1 suits a 1 vCPU / 2 GB VPS.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${WEB_CONCURRENCY:-2} --no-access-log"]

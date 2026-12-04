@@ -36,6 +36,9 @@ async def create_password(body: Pw, request: Request):
         raise HTTPException(409, {"code": "ALREADY_SET", "message": "An admin password already exists."})
     try:
         await store.put("admin_password", security.hash_password(body.password))
+        from .. import audit
+
+        await audit.record("admin_password_created", ip=security.client_ip(request))
     except Exception:
         await redis.delete("admin:setup_lock")
         raise

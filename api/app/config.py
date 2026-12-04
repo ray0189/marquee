@@ -36,6 +36,13 @@ class Config(BaseSettings):
     link_rate_per_min: int = 600
     max_devices: int = 5  # per invite link
 
+    # viewer sessions (days). A session is renewed while in use; one unused for longer than the idle limit, or
+    # older than the absolute limit, must open its invite link again.
+    session_idle_days: int = Field(60, ge=1, le=400)
+    session_renew_days: int = Field(7, ge=1, le=60)  # reissue the session token when it is older than this
+    session_max_days: int = Field(400, ge=1, le=400)  # absolute cap (legacy tokens were valid 400 days)
+    media_link_hours: int = Field(6, ge=1, le=24)  # lifetime of an /api/media handle (the player renews it)
+
     # discovery
     # Same public addons AIOStreams uses. Comet and StremThru Torz take their settings as base64 JSON in the URL;
     # these ask for plain torrent hashes (no debrid key), since Marquee checks TorBox's cache itself.

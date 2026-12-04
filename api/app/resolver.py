@@ -185,3 +185,42 @@ async def _prewarm(top: dict, season: int | None, episode: int | None, ip: str, 
         await redis.setex(ck, 480, url)
     except Exception as e:  # noqa: BLE001
         log.debug("prewarm skipped: %s", e)
+
+
+# --- source authorisation ----------------------------------------------------------------------------------
+# /play only accepts a hash the resolver listed for that same title (or a library item matching it), so a viewer
+# can't make the server add or stream arbitrary torrents on the owner's account.
+
+OFFERED_TTL = 24 * 3600
+
+
+def _offered_key(meta: dict, season: int | None, episode: int | None) -> str:
+    return f"offered:{meta.get('imdb_id') or meta.get('id')}:{season or 0}:{episode or 0}"
+
+
+async def remember_offered(meta: dict, season: int | None, episode: int | None, hashes: list[str]) -> None:
+    if not hashes:
+        return
+    key = _offered_key(meta, season, episode)
+    await redis.sadd(key, *[h.lower() for h in hashes])
+    await redis.expire(key, OFFERED_TTL)
+
+
+async def was_offered(meta: dict, season: int | None, episode: int | None, info_hash: str, wait: float = 12.0) -> bool:
+    key = _offered_key(meta, season, episode)
+    if await redis.sismember(key, info_hash):
+        return True
+    try:
+        lib = await library.match(meta.get("title") or "", meta.get("year"), meta.get("type") or ("tv" if season is not None else "movie"), season, episode)
+        if any(c.hash.lower() == info_hash for c in lib):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    # The watch page opens the source list and may press Play before the list has arrived (a shared or reloaded
+    # watch URL): give the running resolver a moment to list it.
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.4)
+        if await redis.sismember(key, info_hash):
+            return True
+    return False

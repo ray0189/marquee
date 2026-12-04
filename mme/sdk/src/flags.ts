@@ -43,9 +43,10 @@ function checkUrl() {
 
 const defaultOn = () => (import.meta.env?.VITE_MME_DEFAULT ?? "") === "1";
 
-/** Profiles (invite-link labels, case-insensitive) that get MME by default during the alpha. Override at build time
- *  with VITE_MME_PROFILES="Name1,Name2" (empty = none). A device's own choice (?mme=0/1, overlay toggle) still wins. */
-const PROFILES = ((import.meta.env?.VITE_MME_PROFILES as string | undefined) ?? "Rayyan")
+/** Profiles (invite-link labels, case-insensitive) that get MME by default. Empty unless set at build time with
+ *  VITE_MME_PROFILES="Name1,Name2"; the admin's default engine setting and a device's own choice (?mme=0/1,
+ *  player settings) take precedence. No personal default is baked into the public build. */
+const PROFILES = ((import.meta.env?.VITE_MME_PROFILES as string | undefined) ?? "")
   .split(",")
   .map((x) => x.trim().toLowerCase())
   .filter(Boolean);

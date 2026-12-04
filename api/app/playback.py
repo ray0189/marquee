@@ -92,6 +92,7 @@ async def play(
     subtitle_index: int | None = None,
     link_id: int = 0,
     film: tuple[str, int | None] | None = None,
+    device_id: int = 0,
 ) -> dict:
     item, f = await locate(info_hash, season, episode, film)
     hints = parse(_short(f["name"]), item["name"]).to_dict()
@@ -101,7 +102,7 @@ async def play(
         # The player will probably end up asking for TorBox's transcode (browsers can't play DTS/TrueHD-only
         # audio or, outside Safari, Dolby Vision). Start it now so it's ready when the player switches,
         # instead of only after the player has tried the file and given up.
-        _warm(play(info_hash, season, episode, "hls", ip, None, None, link_id, film))
+        _warm(play(info_hash, season, episode, "hls", ip, None, None, link_id, film, device_id))
 
     if mode == "direct":
         # TorBox's CDN links can embed the account key. Such a link never reaches a browser: the file is
@@ -110,7 +111,7 @@ async def play(
         if not raw:
             raw = await torbox.request_dl_raw(item["id"], f["id"], None)
             await redis.setex(f"dlraw:{item['id']}:{f['id']}", 480, raw)
-        proxy = f"/api/media/{security.sign_media(item['id'], f['id'], link_id)}"
+        proxy = f"/api/media/{security.sign_media(item['id'], f['id'], link_id, device_id)}"
         if await torbox.embeds_key(raw):
             return {**base, "url": proxy, "proxy": proxy, "mime": _mime(f["name"]), "proxied": True}
         ck = f"play:{info_hash}:{f['id']}:{ip}"
@@ -135,7 +136,7 @@ async def play(
             eng = english_track(s["audios"])
             if eng not in (None, 0):
                 await redis.setex(en_key, 86400, str(eng))
-                return await play(info_hash, season, episode, mode, ip, eng, subtitle_index, link_id, film)
+                return await play(info_hash, season, episode, mode, ip, eng, subtitle_index, link_id, film, device_id)
         if not s["hls_url"]:
             raise _err(502, "NO_HLS", "TorBox couldn't prepare a transcoded stream for this file.")
         await redis.setex(ck, 1200, json.dumps(s))
@@ -144,7 +145,7 @@ async def play(
         # Same rule as direct play: a URL carrying the account key never reaches a browser. Serve the playlist
         # and its segments through this server under an opaque id instead.
         pid = security.new_token()[:24]
-        await redis.setex(f"hlsproxy:{pid}", 6 * 3600, json.dumps({"url": url, "link": link_id}))
+        await redis.setex(f"hlsproxy:{pid}", 6 * 3600, json.dumps({"url": url, "link": link_id, "device": device_id}))
         url = f"/api/hls/{pid}/{_short(urlsplit(url).path) or 'index.m3u8'}"
     return {
         **base,

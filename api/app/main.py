@@ -7,6 +7,10 @@ from fastapi.responses import JSONResponse
 from . import http, torbox
 from .db import init_db
 from .rds import redis
+from .security import COOKIE, MAX_AGE, is_https
+from . import logsafe
+
+logsafe.install()
 from .routes import admin, setup, watch
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -15,9 +19,21 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    _warn_weak_defaults()
     yield
     await http.close()
     await redis.aclose()
+
+
+def _warn_weak_defaults() -> None:
+    import os
+
+    log = logging.getLogger("marquee")
+    if "marquee:marquee@" in os.environ.get("DATABASE_URL", ""):
+        log.warning("POSTGRES_PASSWORD is the built-in default. The database is only reachable on the internal Docker "
+                    "network, but set your own value on a real server (see docs/SECURITY.md).")
+    if os.environ.get("MEILI_MASTER_KEY", "") == "marquee-internal-meili-key":
+        log.warning("MEILI_MASTER_KEY is the built-in default; set your own (see docs/SECURITY.md).")
 
 
 app = FastAPI(title="Marquee", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -37,6 +53,13 @@ async def headers(request: Request, call_next):
     resp = await call_next(request)
     resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     resp.headers.setdefault("Cache-Control", "no-store")
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    renewed = getattr(request.state, "mq_renewed", None)
+    if renewed:
+        # Session renewal: the browser gets the fresh token as a cookie and (for devices that drop cookies) in a
+        # header the app stores in place of the old one.
+        resp.set_cookie(COOKIE, renewed, max_age=MAX_AGE, httponly=True, samesite="lax", secure=is_https(request), path="/")
+        resp.headers["X-MQ-Session-Renewed"] = renewed
     return resp
 
 

@@ -11,13 +11,14 @@ from .config import cfg
 from .db import SessionLocal
 from .models import Link
 from .rds import redis
-from .security import COOKIE, read_session, verify_access_jwt
+from .security import COOKIE, URL_TOKEN_PATHS, read_session_full, verify_access_jwt
 
 
 @dataclass
 class LinkInfo:
     id: int
     label: str
+    device_id: int = 0
 
 
 def _deny(status: int, code: str, message: str, **extra) -> HTTPException:
@@ -40,11 +41,19 @@ async def require_link(request: Request) -> LinkInfo:
     # strict tracking protection), so the same signed value is also accepted as a header. URLs the browser
     # fetches itself (EventSource, <track>) can't carry headers: they get a short-lived token (mq_t) instead.
     raw = request.cookies.get(COOKIE) or request.headers.get("x-mq-session")
-    lid = read_session(raw) if raw else None
-    if lid is not None:
-        await devices.check(lid, raw, request)
-    elif (t := request.query_params.get("mq_t")):
+    sess = read_session_full(raw) if raw else None
+    lid = sess.link_id if sess else None
+    device_id = 0
+    if sess is not None:
+        checked = await devices.check(sess, raw, request)
+        device_id = checked.device_id
+        if checked.renewed:
+            request.state.mq_renewed = checked.renewed  # set on the response by the middleware in main.py
+    elif (t := request.query_params.get("mq_t")) and request.url.path.startswith(URL_TOKEN_PATHS):
         lid = security.read_url_token(t)
+        device_id = security.url_token_device(t)
+        if lid is not None and not await devices.device_ok(device_id):
+            raise _deny(401, "DEVICE_REMOVED", "This device was signed out. Open your invite link again.")
     if lid is None:
         raise _deny(401, "NO_LINK", "Ask for an invite link to get in.")
     state = await _link_state(lid)
@@ -58,7 +67,7 @@ async def require_link(request: Request) -> LinkInfo:
         async with SessionLocal() as s:
             await s.execute(update(Link).where(Link.id == lid).values(last_seen_at=datetime.now(timezone.utc)))
             await s.commit()
-    return LinkInfo(lid, state["label"])
+    return LinkInfo(lid, state["label"], device_id)
 
 
 async def require_admin(request: Request) -> dict:
@@ -101,6 +110,9 @@ async def _admin_locked(request: Request) -> None:
 
 async def _admin_fail(request: Request) -> None:
     """Count a failed attempt; too many from one IP in a minute locks that IP out briefly."""
+    from . import audit
+
+    await audit.record("admin_auth_failed", actor="unknown", ip=security.client_ip(request))
     try:
         await limiter.acquire(redis, f"adminfail:{security.client_ip(request)}", ADMIN_FAIL_LIMIT, 60_000)
     except limiter.RateLimited:

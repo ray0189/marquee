@@ -26,16 +26,29 @@ async def init_db() -> None:
         await conn.run_sync(_add_missing_columns)
 
 
+# (table, column, SQL type) added after a database may already exist. Additive and nullable only, so an older
+# Marquee can still read the database (rollback safety).
+ADDED_COLUMNS = [
+    ("links", "token_enc", "TEXT"),
+    ("devices", "prev_session_hash", "VARCHAR(64)"),
+    ("devices", "rotated_at", "TIMESTAMP WITH TIME ZONE"),
+]
+
+
 def _add_missing_columns(conn) -> None:
     """create_all never alters existing tables; add columns introduced after a database was created."""
     from sqlalchemy import inspect, text
 
     if conn.dialect.name == "postgresql":
         # IF NOT EXISTS: the API runs two workers that start together and both get here.
-        conn.execute(text("ALTER TABLE links ADD COLUMN IF NOT EXISTS token_enc TEXT"))
+        for table, col, typ in ADDED_COLUMNS:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {typ}"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_devices_prev_session_hash ON devices (prev_session_hash)"))
         return
-    if "token_enc" not in {c["name"] for c in inspect(conn).get_columns("links")}:
-        conn.execute(text("ALTER TABLE links ADD COLUMN token_enc TEXT"))
+    insp = inspect(conn)
+    for table, col, typ in ADDED_COLUMNS:
+        if col not in {c["name"] for c in insp.get_columns(table)}:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {'TIMESTAMP' if 'TIME' in typ else typ}"))
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:

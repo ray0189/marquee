@@ -49,6 +49,11 @@ export async function refreshUrlToken(): Promise<void> {
     /* the cookie or header still works on most devices */
   }
 }
+/** The server renews a session that's in use (the cookie is replaced by itself); keep the header copy in step. */
+export function noteRenewal(res: Response): void {
+  const renewed = res.headers.get("X-MQ-Session-Renewed");
+  if (renewed && session.get()) session.set(renewed);
+}
 export const withSession = (url: string) => (urlToken ? `${url}${url.includes("?") ? "&" : "?"}mq_t=${encodeURIComponent(urlToken)}` : url);
 export const sessionHeaders = (): Record<string, string> => {
   const s = session.get();
@@ -61,6 +66,7 @@ async function request<T>(path: string, init: RequestInit = {}, headers: Record<
     credentials: "same-origin",
     headers: { ...(init.body ? { "Content-Type": "application/json" } : {}), ...sessionHeaders(), ...headers },
   });
+  noteRenewal(res);
   if (!res.ok) {
     let code = "ERROR";
     let message = `Something went wrong (${res.status})`;

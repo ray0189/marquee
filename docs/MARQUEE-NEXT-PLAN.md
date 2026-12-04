@@ -1,0 +1,108 @@
+# Marquee Next — implementation tracker
+
+Branch: `feature/marquee-next` (local clone `~/marquee-next`, based on public `main` @ `a198707`).
+Rule of this tracker: nothing is marked done unless it is implemented **and** covered by a test or a stated
+manual check. "Partial" means code exists but some stated part is missing.
+
+## 1. Existing architecture (as found)
+
+| Area | Where | Notes |
+|---|---|---|
+| API | `api/app` (FastAPI, uvicorn `--workers 2`) | ~2.6k lines. Routes: `routes/watch.py` (viewer), `routes/admin.py`, `routes/setup.py`. |
+| Auth (viewer) | `security.py`, `deps.py`, `devices.py` | Invite token → stateless itsdangerous-signed session (cookie `mq` or `X-MQ-Session` header). Device = sha256 of session token. Short-lived `mq_t` URL token for EventSource/`<track>`. |
+| Auth (admin) | `deps.require_admin` | Cloudflare Access JWT, or `ADMIN_TOKEN`, or scrypt password in settings table. Per-IP lockout. |
+| Storage | PostgreSQL (`links`, `devices`, `history`, `settings`), schema by `create_all` + `_add_missing_columns` | Secrets in settings are Fernet-encrypted with a key derived from the session secret. |
+| Cache | Redis (`volatile-lru`, 256 MB) | Library index (`lib:*`), stream lists, rate limits, link/device state caches. |
+| Search | Meilisearch v1.10 | Local title index (`search.py`). |
+| Provider | `torbox.py` only | Cache check, add, list, requestdl, stream (transcode) creation. Hard-wired into `playback.py`, `resolver.py`, `library.py`, admin status. |
+| Discovery | `indexers.py` + `resolver.py` | Stremio addons queried by IMDb id, progressive SSE results, ranking in `release.py`. |
+| Playback | `playback.py` + `/api/media/{sig}` proxy + `/api/hls/...` proxy | Direct CDN URL when it does not embed the key; otherwise streamed through the API. |
+| Web | `web/` React 18 + Vite + Tailwind, Vidstack + hls.js | Player: `components/Player.tsx`, `PlayerControls.tsx`, `lib/plan.ts`, `lib/remux.ts`. |
+| MME | `mme/core` (Rust → wasm), `mme/sdk` (TS), `mme/codecs` (libav.js/FFmpeg build) | Planner, recovery, PGS, subtitles, bitstream, stats in Rust; session/pipeline worker/presenter in TS. |
+| Deploy | `compose.yaml`, `deploy/Caddyfile`, `deploy.sh` | Caddy serves web + proxies API; admin on `:8081` and `ADMIN_HOST`; nightly `pg_dump` sidecar; optional `cloudflared` profile. |
+| CI | `.github/workflows/ci.yml` | Line endings, pytest, web build, compose smoke. No Rust/MME, security or dependency scanning. |
+
+Open PRs found: #1 `fix/admin-password-recovery` (stale setup lock + interactive password CLI) — **cherry-picked**
+onto this branch with authorship kept. #2 `feature/portable-backups` (draft, encrypted portable export + offline
+restore CLI) — to be reused in Phase 9.
+
+## 2. Baseline (before any change, 2026-12-04, M1 / macOS)
+
+| Suite | Command | Result |
+|---|---|---|
+| API | `cd api && .venv/bin/pytest -q` (Python 3.12) | 33 passed, 1 skipped |
+| Web | `cd web && npm ci && npm run build` | builds; warning: chunks > 900 kB (mediabunny DTS/AC-3/TrueHD) |
+| Rust core | `cd mme/core && cargo test` | 33 passed |
+| MME SDK | `cd mme/sdk && npm run typecheck` | **cannot run**: no `package-lock.json`, so `npm ci` fails (pre-existing) |
+| Compose smoke / e2e | needs Docker / local Redis | not run at baseline (Docker daemon not running) |
+
+Notes: Python 3.15 (system default) has no wheels for some pinned deps; use 3.12 as CI does.
+
+## 3. Audit findings (Phase 1 scope marked P1)
+
+Security
+- P1 Viewer session lifetime 400 days, purely stateless, never renewed or shortened. (`security.MAX_AGE`)
+- P1 Device-limit registration is check-then-insert: concurrent joins can exceed the limit. (`devices.register`)
+- P1 Invite rotation keeps every existing session; there is no "sign out all devices".
+- P1 `mq_t` URL token (6 h) is accepted by **every** viewer route, so a leaked URL grants full API access.
+- P1 `/api/media/{sig}` handle valid 12 h, needs no cookie, is not tied to a device (revoking a device does not stop it).
+- P1 `/api/play` accepts any 40-hex info-hash: a viewer could make the server add/stream arbitrary torrents
+  on the owner's TorBox account, unrelated to the title requested.
+- P1 Admin port published on all interfaces (`8081:8081`).
+- P1 Default `POSTGRES_PASSWORD=marquee` / fixed Meili key when no `.env`; data services share the public network.
+- P1 CSP is only `frame-ancestors 'none'`.
+- P1 Resolver errors are echoed to clients verbatim (`str(e)`), which may include upstream URLs; no log redaction.
+- P1 No audit log of admin actions.
+- P1 `mme/sdk/src/flags.ts` turns MME on for a hard-coded personal profile name.
+- Later: CSRF (cookie is SameSite=Lax and all mutations are JSON + custom header → low risk; document), SSRF review of
+  indexer URLs (admin-only), backup/migration endpoint security (Phases 9–10).
+
+Efficiency / bugs
+- `hls_proxy` loads whole segments into memory (`up.content`). (Phase 15 / P1 quick fix)
+- `uvicorn --workers 2` fixed; on 1 vCPU make configurable. (later)
+- No Docker log rotation. (P1 quick fix)
+- TorBox is called from `playback`, `resolver`, `library`, admin status directly → Phase 2 provider abstraction.
+
+## 4. Phase status
+
+| Phase | Status | Commit(s) | Notes |
+|---|---|---|---|
+| 1 Baseline, bugs, security, config | **done** | see git log "Phase 1" | 49 API tests pass; CSP not yet verified in a real browser (Phase 11) |
+| 2 Provider interface + TorBox adapter | not started | | |
+| 3 Other provider adapters | not started | | |
+| 4 Smart playback + recovery | not started | | |
+| 5 MME buffering/audio/video | not started | | |
+| 6 Unified player settings | not started | | |
+| 7 Advanced admin + monitoring | not started | | |
+| 8 Cloudflare | not started | | |
+| 9 Backup & restore | not started | | reuse PR #2 |
+| 10 Migration + handover | not started | | |
+| 11 Tests, docs, release prep | not started | | |
+
+## 5. Phase 1 checklist
+
+- [x] PR #1 cherry-picked (stale `admin:setup_lock` cleared on reset; `set-admin-password` CLI).
+- [x] Sessions: device-bound tokens, sliding renewal (`SESSION_RENEW_DAYS`), idle expiry (`SESSION_IDLE_DAYS`),
+      absolute cap; legacy tokens accepted and upgraded (tests: `test_auth.py`).
+- [x] Atomic device limit (Redis lock + row lock) — concurrency test.
+- [x] Rotate with optional sign-out; sign-out-all endpoint; revoking a link signs devices out.
+- [x] `mq_t` URL tokens only on `/api/streams/`, `/api/subs/vtt`; device-bound.
+- [x] Media + HLS relay handles device-bound, `MEDIA_LINK_HOURS` (6 h, was 12 h); legacy handles still read.
+- [x] `/api/play` source authorisation (`resolver.remember_offered/was_offered`).
+- [x] Audit log table + `/api/admin/audit`.
+- [x] Log/traceback redaction (`logsafe.py`); viewer-facing resolver errors redacted.
+- [x] Compose: admin port on 127.0.0.1 by default (`ADMIN_BIND`), internal `backend` network, log caps,
+      `API_WORKERS`; weak-default warnings.
+- [x] CSP + COOP in Caddy with `CSP_HEADER` escape hatch. **Browser verification pending (Phase 11).**
+- [x] Removed hard-coded personal MME profile default from `mme/sdk/src/flags.ts`.
+- [x] HLS proxy streams segments instead of buffering them in memory.
+- [x] **Pre-existing bug found:** a fresh `pip install` resolves `opentelemetry-api 1.46.0`, which makes every FastAPI
+      0.162 request raise `TypeError` (a fresh Docker build today would be broken). Pinned to 1.45.3.
+- [x] `docs/SECURITY.md`.
+
+Behaviour changes to call out at deploy time: admin port no longer on LAN by default; viewers idle > 60 days must
+re-open their link; `/api/play` refuses hashes not listed for the title.
+
+## 6. Next action
+
+Phase 2 (provider interface).

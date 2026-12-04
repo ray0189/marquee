@@ -36,7 +36,11 @@ async def main(argv: list[str]) -> int:
             link.revoked_at = datetime.now(timezone.utc)
             await s.commit()
             await redis.delete(f"link:{link.id}")
-            print(f"revoked {link.label}")
+            from . import audit, devices
+
+            n = await devices.revoke_all(link.id)
+            await audit.record("link_revoked", target=f"link:{link.id}", actor="cli")
+            print(f"revoked {link.label} (signed out {n} devices)")
         elif cmd == "reset-admin-password":
             await store.remove("admin_password")  # the next visit to admin asks for a new one
             await redis.delete("admin:setup_lock")

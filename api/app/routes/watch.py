@@ -14,14 +14,15 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import devices, limiter, playback, resolver, search, subtitles, tmdb, torbox
+from .. import audit, devices, limiter, playback, resolver, search, subtitles, tmdb, torbox
+from ..logsafe import public_error
 from ..config import cfg
 from ..db import get_db
 from ..deps import LinkInfo, _link_state, require_link
 from ..models import History, Link, iso, utcnow
 from ..http import client
 from ..rds import redis
-from ..security import COOKIE, MAX_AGE, URL_TOKEN_AGE, client_ip, hash_token, is_https, read_media, read_session, sign_session, sign_url_token
+from ..security import COOKIE, MAX_AGE, URL_TOKEN_AGE, client_ip, hash_token, is_https, read_media, read_session_full, sign_url_token
 
 log = logging.getLogger("marquee.watch")
 router = APIRouter()
@@ -53,20 +54,21 @@ async def join(body: JoinReq, request: Request, response: Response, db: AsyncSes
         raise HTTPException(429, {"code": "SLOW_DOWN", "message": "Too many attempts"})
     link = (await db.execute(select(Link).where(Link.token_hash == hash_token(body.token.strip())))).scalar_one_or_none()
     if not link or link.revoked_at:
+        await audit.record("join_failed", actor="viewer", ip=client_ip(request))
         raise HTTPException(403, {"code": "BAD_LINK", "message": "This invite link isn't valid."})
     # Re-opening the link on a device that's already in costs nothing; a new device needs a free slot.
     old = request.cookies.get(COOKIE) or request.headers.get("x-mq-session")
-    if old and read_session(old) == link.id:
+    if old and (sess := read_session_full(old)) and sess.link_id == link.id:
         try:
-            await devices.check(link.id, old, request)
-            return {"ok": True, "label": link.label, "session": old}
+            checked = await devices.check(sess, old, request)
+            token = checked.renewed or old
+            if checked.renewed:
+                response.set_cookie(COOKIE, token, max_age=MAX_AGE, httponly=True, samesite="lax", secure=is_https(request), path="/")
+            return {"ok": True, "label": link.label, "session": token}
         except HTTPException:
             pass
-    if await devices.active_count(db, link.id) >= cfg.max_devices:
-        raise devices.full_error()
-    token = sign_session(link.id)
-    await devices.register(db, link.id, token, request)
-    await db.commit()
+    token, dev = await devices.register_new(db, link.id, request)  # atomic: raises DEVICE_LIMIT when full
+    await audit.record("device_joined", target=f"link:{link.id} device:{dev.id}", actor="viewer", ip=client_ip(request))
     response.set_cookie(COOKIE, token, max_age=MAX_AGE, httponly=True, samesite="lax", secure=is_https(request), path="/")
     return {"ok": True, "label": link.label, "session": token}
 
@@ -79,7 +81,7 @@ async def me(link: LinkInfo = Depends(require_link)):
 @router.get("/url-token")
 async def url_token(link: LinkInfo = Depends(require_link)):
     """A short-lived token for URLs the browser fetches itself; the page refreshes it well before it expires."""
-    return {"token": sign_url_token(link.id), "max_age": URL_TOKEN_AGE}
+    return {"token": sign_url_token(link.id, link.device_id), "max_age": URL_TOKEN_AGE}
 
 
 # --- browse ---------------------------------------------------------------------
@@ -248,10 +250,12 @@ async def streams(
     async def gen():
         try:
             async for ev in resolver.resolve(m, season, episode, ip):
+                if ev.get("type") == "streams" and ev.get("items"):
+                    await resolver.remember_offered(m, season, episode, [i["hash"] for i in ev["items"]])
                 yield f"data: {json.dumps(ev)}\n\n"
         except Exception as e:  # noqa: BLE001
             log.exception("resolver failed")
-            yield f"data: {json.dumps({'type': 'error', 'code': 'RESOLVER', 'message': str(e)[:200]})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'code': 'RESOLVER', 'message': public_error(e)})}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -297,11 +301,15 @@ async def play(body: PlayReq, request: Request, link: LinkInfo = Depends(require
         raise HTTPException(422, {"code": "EPISODE", "message": "season and episode are required"})
     t0 = time.monotonic()
     film = None
+    m = await tmdb.meta(body.media_type, body.tmdb_id)
     if body.media_type == "movie":  # lets a collection pack serve the right film
-        m = await tmdb.meta("movie", body.tmdb_id)
         film = (m.get("title") or "", m.get("year"))
+    if not await resolver.was_offered(m, body.season, body.episode, body.hash.lower()):
+        # Only sources found for this title (by the resolver, or already in the library) may be played: otherwise
+        # any viewer could make the server add or stream arbitrary torrents on the owner's account.
+        raise HTTPException(403, {"code": "SOURCE_UNKNOWN", "message": "That source wasn't found for this title. Pick one from the list."})
     t1 = time.monotonic()
-    res = await playback.play(body.hash.lower(), body.season, body.episode, body.mode, client_ip(request), body.audio_index, body.subtitle_index, link.id, film)
+    res = await playback.play(body.hash.lower(), body.season, body.episode, body.mode, client_ip(request), body.audio_index, body.subtitle_index, link.id, film, link.device_id)
     if (took := time.monotonic() - t0) > 1.5:
         log.warning("slow play link=%s hash=%s mode=%s total=%.1fs tmdb=%.1fs", link.id, body.hash[:12], body.mode, took, t1 - t0)
     now = time.time()
@@ -437,28 +445,47 @@ async def hls_proxy(pid: str, path: str, request: Request):
     info = json.loads(raw)
     if not (await _link_state(int(info["link"])))["ok"]:
         raise HTTPException(401, {"code": "REVOKED", "message": "This invite link is no longer active."})
+    if not await devices.device_ok(int(info.get("device") or 0)):
+        raise HTTPException(401, {"code": "DEVICE_REMOVED", "message": "This device was signed out."})
     origin = urlsplit(info["url"])
     base_dir = origin.path.rsplit("/", 1)[0] + "/"
     target = f"{origin.scheme}://{origin.netloc}{base_dir}{path}"
     query = request.url.query or origin.query  # segments usually need the playlist's query (it holds the token)
     if query:
         target += "?" + query
-    up = await client().get(target, timeout=httpx.Timeout(30.0, read=60.0))
+    c = client()
+    up = await c.send(c.build_request("GET", target, timeout=httpx.Timeout(30.0, read=60.0)), stream=True)
     if up.status_code >= 400:
+        await up.aclose()
         raise HTTPException(502, {"code": "UPSTREAM", "message": f"TorBox's stream server answered {up.status_code}."})
     ctype = up.headers.get("content-type", "")
-    if path.endswith(".m3u8") or "mpegurl" in ctype.lower():
-        host = f"{origin.scheme}://{origin.netloc}"
-        lines = []
-        for line in up.text.splitlines():
-            if line.startswith(host + base_dir):
-                line = line[len(host + base_dir):]
-            elif line.startswith(host):
-                line = None  # outside the playlist's folder: can't be relayed safely
-            if line is not None:
-                lines.append(line)
-        return Response("\n".join(lines) + "\n", media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
-    return Response(up.content, media_type=ctype or "video/mp2t", headers={"Cache-Control": "private, max-age=3600"})
+    if not (path.endswith(".m3u8") or "mpegurl" in ctype.lower()):
+        # Segments are streamed through, never held whole in memory (several MB each, many viewers).
+        async def seg():
+            try:
+                async for chunk in up.aiter_raw(1 << 18):
+                    yield chunk
+            finally:
+                await up.aclose()
+
+        hdrs = {"Cache-Control": "private, max-age=3600"}
+        if up.headers.get("content-length"):
+            hdrs["Content-Length"] = up.headers["content-length"]
+        return StreamingResponse(seg(), media_type=ctype or "video/mp2t", headers=hdrs)
+    try:
+        await up.aread()
+    finally:
+        await up.aclose()
+    host = f"{origin.scheme}://{origin.netloc}"
+    lines = []
+    for line in up.text.splitlines():
+        if line.startswith(host + base_dir):
+            line = line[len(host + base_dir):]
+        elif line.startswith(host):
+            line = None  # outside the playlist's folder: can't be relayed safely
+        if line is not None:
+            lines.append(line)
+    return Response("\n".join(lines) + "\n", media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
 
 
 @router.api_route("/media/{sig}", methods=["GET", "HEAD"])
@@ -473,9 +500,11 @@ async def media(sig: str, request: Request):
     ids = read_media(sig)
     if not ids:
         raise HTTPException(404, {"code": "BAD_MEDIA", "message": "That stream link has expired. Press play again."})
-    tid, fid, lid = ids
+    tid, fid, lid, did = ids
     if not (await _link_state(lid))["ok"]:
         raise HTTPException(401, {"code": "REVOKED", "message": "This invite link is no longer active."})
+    if not await devices.device_ok(did):
+        raise HTTPException(401, {"code": "DEVICE_REMOVED", "message": "This device was signed out."})
     ck, fk = f"dlraw:{tid}:{fid}", f"dlfinal:{tid}:{fid}"
     # Where TorBox's redirects end up: every seek is a new request, and following the hops each time added a
     # round trip per hop before the first byte.

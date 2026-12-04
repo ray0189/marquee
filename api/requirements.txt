@@ -10,3 +10,6 @@ pydantic-settings==2.16.2
 itsdangerous==2.2.0
 cryptography==50.0.2
 pyjwt[crypto]==2.15.1
+# fastapi 0.162 calls opentelemetry's get_logger with the pre-1.46 signature; 1.46.0 crashes every request
+# with a TypeError. Pinned until fastapi supports it.
+opentelemetry-api==1.45.3

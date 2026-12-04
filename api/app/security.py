@@ -13,7 +13,8 @@ from .config import cfg
 from .http import client
 
 COOKIE = "mq"
-MAX_AGE = 400 * 86400
+LEGACY_MAX_AGE = 400 * 86400  # sessions issued before renewal existed were valid this long
+MAX_AGE = cfg.session_idle_days * 86400  # cookie lifetime; renewed while the device is in use
 
 _ser = URLSafeTimedSerializer(cfg.session_secret, salt="marquee-session")
 _media = URLSafeTimedSerializer(cfg.session_secret, salt="marquee-media")
@@ -22,15 +23,38 @@ URL_TOKEN_AGE = 6 * 3600  # long enough for subtitles turned on near the end of 
 _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(("fernet:" + cfg.session_secret).encode()).digest()))
 
 
-def sign_session(link_id: int) -> str:
-    return _ser.dumps({"l": link_id, "n": secrets.token_hex(6)})  # n: each sign-in is its own device
+def sign_session(link_id: int, device_id: int | None = None) -> str:
+    """n: each sign-in is its own device. d: the device row this session belongs to (sessions issued before
+    devices were bound to tokens have none, and are registered lazily for compatibility)."""
+    body: dict = {"l": link_id, "n": secrets.token_hex(6)}
+    if device_id is not None:
+        body["d"] = device_id
+    return _ser.dumps(body)
+
+
+class Session:
+    __slots__ = ("link_id", "device_id", "issued_at")
+
+    def __init__(self, link_id: int, device_id: int | None, issued_at: float):
+        self.link_id, self.device_id, self.issued_at = link_id, device_id, issued_at
+
+    @property
+    def age(self) -> float:
+        return time.time() - self.issued_at
+
+
+def read_session_full(token: str) -> Session | None:
+    try:
+        body, ts = _ser.loads(token, max_age=min(LEGACY_MAX_AGE, cfg.session_max_days * 86400), return_timestamp=True)
+        d = body.get("d")
+        return Session(int(body["l"]), int(d) if d is not None else None, ts.timestamp())
+    except Exception:
+        return None
 
 
 def read_session(token: str) -> int | None:
-    try:
-        return int(_ser.loads(token, max_age=MAX_AGE)["l"])
-    except Exception:
-        return None
+    s = read_session_full(token)
+    return s.link_id if s else None
 
 
 def new_token() -> str:
@@ -122,24 +146,33 @@ async def check_password(pw: str, stored: str) -> bool:
     return ok
 
 
-def sign_media(torrent_id: int, file_id: int, link_id: int) -> str:
+def sign_media(torrent_id: int, file_id: int, link_id: int, device_id: int | None = None) -> str:
     """Opaque handle for the server-side download proxy; reveals nothing about the CDN link. Carries the
-    invite link it was issued to, so revoking that link stops the stream too."""
-    return _media.dumps([torrent_id, file_id, link_id])
+    invite link and device it was issued to, so revoking either stops the stream too."""
+    return _media.dumps([torrent_id, file_id, link_id, device_id or 0])
 
 
-def read_media(sig: str) -> tuple[int, int, int] | None:
+def read_media(sig: str) -> tuple[int, int, int, int] | None:
+    """(torrent, file, link, device). Device 0 = issued before handles were device-bound."""
     try:
-        a, b, c = _media.loads(sig, max_age=12 * 3600)
-        return int(a), int(b), int(c)
+        v = _media.loads(sig, max_age=cfg.media_link_hours * 3600)
+        if len(v) == 3:
+            v = [*v, 0]
+        a, b, c, d = v
+        return int(a), int(b), int(c), int(d)
     except Exception:
         return None
 
 
-def sign_url_token(link_id: int) -> str:
+def sign_url_token(link_id: int, device_id: int | None = None) -> str:
     """Short-lived stand-in for the session, for URLs the browser fetches itself (EventSource, <track>).
-    The 400-day session never goes in a URL, where it would land in proxy logs and browser history."""
-    return _urltok.dumps({"l": link_id})
+    The session never goes in a URL, where it would land in proxy logs and browser history. Only accepted on
+    the few routes listed in URL_TOKEN_PATHS, so a leaked URL can't be used for anything else."""
+    return _urltok.dumps({"l": link_id, "d": device_id or 0})
+
+
+# Routes a URL token may authorise (prefixes of request.url.path).
+URL_TOKEN_PATHS = ("/api/streams/", "/api/subs/vtt")
 
 
 def read_url_token(tok: str) -> int | None:
@@ -147,3 +180,10 @@ def read_url_token(tok: str) -> int | None:
         return int(_urltok.loads(tok, max_age=URL_TOKEN_AGE)["l"])
     except Exception:
         return None
+
+
+def url_token_device(tok: str) -> int:
+    try:
+        return int(_urltok.loads(tok, max_age=URL_TOKEN_AGE).get("d") or 0)
+    except Exception:
+        return 0

@@ -8,14 +8,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import devices as devs, library, limiter, search, settings_store as store, torbox
+from .. import audit, devices as devs, library, limiter, search, settings_store as store, torbox
 from ..config import cfg
 from ..db import get_db
 from ..deps import _admin_fail, require_admin
 from ..http import client
-from ..models import Device, Link, iso
+from ..models import AuditEvent, Device, Link, iso
 from ..rds import redis
-from ..security import check_password, decrypt, encrypt, hash_password, hash_token, new_token
+from ..security import check_password, client_ip, decrypt, encrypt, hash_password, hash_token, new_token
 
 router = APIRouter(dependencies=[Depends(require_admin)])
 
@@ -129,8 +129,19 @@ async def remove_device(link_id: int, device_id: int, db: AsyncSession = Depends
         raise HTTPException(404, {"code": "NOT_FOUND", "message": "No such device"})
     d.revoked_at = datetime.now(timezone.utc)
     await db.commit()
-    await devs.forget(d.session_hash)
+    await devs.forget(d.session_hash, d.prev_session_hash, d.id)
+    await audit.record("device_removed", target=f"link:{link_id} device:{device_id}")
     return {"ok": True}
+
+
+@router.delete("/links/{link_id}/devices")
+async def remove_all_devices(link_id: int, db: AsyncSession = Depends(get_db)):
+    """Sign every device of this link out. The link itself keeps working for anyone who opens it again."""
+    if not await db.get(Link, link_id):
+        raise HTTPException(404, {"code": "NOT_FOUND", "message": "No such link"})
+    n = await devs.revoke_all(link_id)
+    await audit.record("devices_revoked_all", target=f"link:{link_id}", detail=f"{n} devices")
+    return {"ok": True, "signed_out": n}
 
 
 @router.post("/links")
@@ -139,19 +150,26 @@ async def create_link(body: NewLink, db: AsyncSession = Depends(get_db)):
     link = Link(label=body.label.strip(), token_hash=hash_token(token), token_enc=encrypt(token))
     db.add(link)
     await db.commit()
+    await audit.record("link_created", target=f"link:{link.id}")
     return await _link(link)
 
 
+class RotateBody(BaseModel):
+    sign_out_devices: bool = False
+
+
 @router.post("/links/{link_id}/rotate")
-async def rotate(link_id: int, db: AsyncSession = Depends(get_db)):
-    """Issue a new URL for a link (e.g. one made before URLs were kept). The old URL stops working; anyone
-    already signed in with it stays signed in, since sessions belong to the link, not the URL."""
+async def rotate(link_id: int, body: RotateBody | None = None, db: AsyncSession = Depends(get_db)):
+    """Issue a new URL for a link. The old URL stops working. By default anyone already signed in stays signed
+    in (sessions belong to the link, not the URL); with sign_out_devices every device must use the new URL."""
     link = await db.get(Link, link_id)
     if not link or link.revoked_at:
         raise HTTPException(404, {"code": "NOT_FOUND", "message": "No such active link"})
     token = new_token()
     link.token_hash, link.token_enc = hash_token(token), encrypt(token)
     await db.commit()
+    n = await devs.revoke_all(link_id) if body and body.sign_out_devices else 0
+    await audit.record("link_rotated", target=f"link:{link_id}", detail=f"signed_out={n}")
     return await _link(link)
 
 
@@ -163,6 +181,8 @@ async def revoke(link_id: int, db: AsyncSession = Depends(get_db)):
     link.revoked_at = datetime.now(timezone.utc)
     await db.commit()
     await redis.delete(f"link:{link_id}")  # takes effect immediately
+    await devs.revoke_all(link_id)
+    await audit.record("link_revoked", target=f"link:{link_id}")
     return await _link(link)
 
 
@@ -215,6 +235,7 @@ async def set_torbox_key(body: KeyBody):
     except torbox.TorBoxError as e:
         raise HTTPException(422, {"code": e.code, "message": e.detail or "TorBox rejected this key"})
     await store.put("torbox_key", key, secret=True)
+    await audit.record("provider_key_set", target="torbox")
     await redis.delete("tb:me")
     await library.clear()
     asyncio.create_task(_resync())
@@ -236,6 +257,7 @@ async def set_tmdb_key(body: KeyBody):
     if r.status_code != 200:
         raise HTTPException(422, {"code": "TMDB_KEY", "message": "TMDB rejected this key"})
     await store.put("tmdb_key", key, secret=True)
+    await audit.record("tmdb_key_set")
     return {"ok": True}
 
 
@@ -259,6 +281,7 @@ async def change_password(body: PasswordChange, request: Request):
     if body.new == body.current:
         raise HTTPException(422, {"code": "SAME_PASSWORD", "message": "Choose a different password."})
     await store.put("admin_password", hash_password(body.new))
+    await audit.record("admin_password_changed", ip=client_ip(request))
     return {"ok": True}
 
 
@@ -277,6 +300,7 @@ async def set_general(body: UrlBody):
     if not u.startswith(("http://", "https://")):
         raise HTTPException(422, {"code": "URL", "message": "Must start with http:// or https://"})
     await store.put("watch_url", u)
+    await audit.record("watch_url_set", detail=u)
     return {"ok": True}
 
 
@@ -287,3 +311,15 @@ async def keys_status():
         "torbox": {"set": bool(tb), "last4": tb[-4:] if tb else "", "source": "admin" if await store.get("torbox_key") else ("env" if tb else "")},
         "tmdb": {"set": bool(tm), "last4": tm[-4:] if tm else "", "source": "admin" if await store.get("tmdb_key") else ("env" if tm else "")},
     }
+
+
+# --- audit log ----------------------------------------------------------------------
+
+
+@router.get("/audit")
+async def audit_log(limit: int = 100, before: int | None = None, db: AsyncSession = Depends(get_db)):
+    q = select(AuditEvent).order_by(AuditEvent.id.desc()).limit(max(1, min(limit, 500)))
+    if before:
+        q = q.where(AuditEvent.id < before)
+    return [{"id": e.id, "at": iso(e.at), "actor": e.actor, "action": e.action, "target": e.target, "ip": e.ip, "detail": e.detail}
+            for e in (await db.execute(q)).scalars()]
