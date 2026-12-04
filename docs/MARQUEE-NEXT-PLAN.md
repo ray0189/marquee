@@ -103,6 +103,24 @@ Efficiency / bugs
 Behaviour changes to call out at deploy time: admin port no longer on LAN by default; viewers idle > 60 days must
 re-open their link; `/api/play` refuses hashes not listed for the title.
 
-## 6. Next action
+## 6. Work streams (parallel, 2026-12-04)
 
-Phase 2 (provider interface).
+| Stream | Worktree / branch | Phases | Progress file |
+|---|---|---|---|
+| Providers + smart playback backend | `~/marquee-wt-providers` / `wt/providers` | 2, 3, 4 (backend) | `docs/progress/providers.md` |
+| MME | `~/marquee-wt-mme` / `wt/mme` | 5 | `docs/progress/mme.md` |
+| Backup + migration | `~/marquee-wt-backup` / `wt/backup` | 9, 10 | `docs/progress/backup-migration.md` |
+| Advanced admin, monitoring, Cloudflare, efficiency | `~/marquee-wt-admin` / `wt/admin` | 7, 8, 15 (part) | `docs/progress/admin-cloudflare.md` |
+| Player UI (fallback + unified settings) | after providers + MME merge | 4 (frontend), 6 | — |
+
+Shared contract committed before the split: `api/app/advanced.py` (PlaybackDefaults, Runtime).
+Each branch is merged into `feature/marquee-next` when its agent finishes; then tests re-run on the merge.
+
+Base-branch extras: CI gained Rust tests, pip-audit, npm/cargo audit (report-only), gitleaks, CSP check.
+`pip-audit`: no known vulnerabilities. `npm audit --omit=dev`: react-router-dom 6.30.6 has high-severity advisories
+(open redirect via backslash/tab, ReDoS in matchPath; SSR items don't apply). Fix requires v7 (breaking) — scheduled
+for the final pass once parallel work has merged (shared node_modules).
+
+## 7. Next action
+
+Wait for stream results; merge each; then player UI stream; then Phase 11.
