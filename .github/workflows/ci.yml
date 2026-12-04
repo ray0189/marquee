@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # Scripts run inside Linux containers: a CRLF line ending breaks them ("#!/bin/sh\r": no such file).
   line-endings:
@@ -68,6 +75,42 @@ jobs:
       - run: npm ci
       - run: npm run build
 
+  mme-core:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mme/core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mme/core
+      - run: cargo test --locked
+
+  # Known-vulnerable dependencies (advisory databases) and committed secrets. Report-only for npm/Rust advisories
+  # in transitive deps we can't change quickly; pip-audit and the secret scan fail the job.
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python dependency audit
+        run: pip install pip-audit && pip-audit -r api/requirements.txt
+      - name: npm audit (production deps)
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high || echo "::warning::npm audit reported issues"
+      - name: Rust advisories
+        run: cargo install cargo-audit --locked && (cd mme/core && cargo audit) || echo "::warning::cargo audit reported issues"
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   # Build and start the whole stack exactly as a new user would, with no .env, and check every service.
   compose-smoke:
     runs-on: ubuntu-latest
@@ -80,6 +123,8 @@ jobs:
         run: |
           curl -fsS http://localhost:8080/api/health
           curl -fsS -o /dev/null http://localhost:8081/admin
+          # Security headers are served
+          curl -fsSI http://localhost:8080/ | grep -qi '^content-security-policy:' || { echo "no CSP header"; exit 1; }
           code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/admin/setup/state)
           [ "$code" = 404 ] || { echo "admin API reachable on the public port ($code)"; exit 1; }
       - name: Worker is running
