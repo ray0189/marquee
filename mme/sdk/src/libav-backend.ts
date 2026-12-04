@@ -168,7 +168,7 @@ export class LibavBackend {
   private swDecoders = new Map<string, LibAV>();
   private audioDec: LibAV | null = null;
 
-  private constructor(private src: string | Blob, private host: BackendHost) {
+  private constructor(src: string | Blob, private host: BackendHost) {
     this.reader = new RangeReader(src);
   }
 
