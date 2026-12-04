@@ -69,9 +69,23 @@ async def ingest_loop() -> None:
         await asyncio.sleep(3600)
 
 
+async def backup_loop() -> None:
+    """Scheduled encrypted backups (Admin -> Backup & Restore). Checks once a minute whether one is due."""
+    from . import backup_service
+
+    while True:
+        try:
+            run = await backup_service.scheduled_tick()
+            if run:
+                log.info("scheduled backup: %s %s", run["status"], run["filename"])
+        except Exception:  # noqa: BLE001
+            log.exception("scheduled backup check failed")
+        await asyncio.sleep(60)
+
+
 async def main() -> None:
     await init_db()
-    await asyncio.gather(library_loop(), ingest_loop())
+    await asyncio.gather(library_loop(), ingest_loop(), backup_loop())
 
 
 if __name__ == "__main__":

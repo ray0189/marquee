@@ -11,7 +11,7 @@ from .security import COOKIE, MAX_AGE, is_https
 from . import logsafe
 
 logsafe.install()
-from .routes import admin, setup, watch
+from .routes import admin, backup, setup, watch
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -40,6 +40,7 @@ app = FastAPI(title="Marquee", docs_url=None, redoc_url=None, openapi_url=None, 
 app.include_router(watch.router, prefix="/api")
 app.include_router(setup.router, prefix="/api/admin/setup")
 app.include_router(admin.router, prefix="/api/admin")
+app.include_router(backup.router, prefix="/api/admin/backup")
 
 
 @app.get("/api/health")

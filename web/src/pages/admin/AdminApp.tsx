@@ -1,8 +1,9 @@
-import { Activity, Copy, KeyRound, Link2, LogOut, RefreshCw, Rss, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Activity, Copy, DatabaseBackup, KeyRound, Link2, LogOut, RefreshCw, Rss, SlidersHorizontal, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ApiError, admin, adminSend, adminToken, post } from "../../api";
 import { Wordmark } from "../../components/Logo";
+import BackupTab from "./BackupTab";
 
 type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "backup";
 const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
@@ -11,7 +12,7 @@ const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "sources", label: "Sources", icon: Rss },
   { id: "quality", label: "Quality", icon: SlidersHorizontal },
   { id: "keys", label: "Keys", icon: KeyRound },
-  { id: "backup", label: "Backup & Restore", icon: RefreshCw },
+  { id: "backup", label: "Backup & Restore", icon: DatabaseBackup },
 ];
 
 interface Status {
@@ -709,58 +710,6 @@ export default function AdminApp() {
         {tab === "keys" && <Keys />}
         {tab === "backup" && <BackupTab />}
       </main>
-    </div>
-  );
-}
-
-function BackupTab() {
-  const [password, setPassword] = useState("");
-  const [repeat, setRepeat] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  async function download() {
-    setBusy(true);
-    setMessage("");
-    try {
-      const data = await adminSend<Record<string, unknown>>("POST", "/backup/export", { password });
-      const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "marquee-portable-" + new Date().toISOString().slice(0, 10) + ".json";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setPassword("");
-      setRepeat("");
-      setMessage("Encrypted backup downloaded. Keep its password somewhere safe.");
-    } catch (e) {
-      setMessage((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="space-y-4">
-      <div className="card space-y-4">
-        <h2 className="font-display text-xl font-semibold">Create portable backup</h2>
-        <p className="text-sm text-bone-dim">Includes invite links, registered devices, watch history, database settings and the session signing secret. Environment variables, media files and rebuildable caches are not included.</p>
-        <form className="space-y-3" onSubmit={e => { e.preventDefault(); void download(); }}>
-          <input className="input" type="password" autoComplete="new-password" placeholder="Backup password (12+ characters)" value={password} onChange={e => setPassword(e.target.value)} maxLength={200} />
-          <input className="input" type="password" autoComplete="new-password" placeholder="Repeat backup password" value={repeat} onChange={e => setRepeat(e.target.value)} maxLength={200} />
-          <button className="btn-primary" disabled={busy || password.length < 12 || password !== repeat}>{busy ? "Creating backup…" : "Download encrypted backup"}</button>
-        </form>
-        {message && <p role="status" className="text-sm text-bone-dim">{message}</p>}
-      </div>
-      <div className="card space-y-3">
-        <h2 className="font-display text-xl font-semibold">Restore or migrate</h2>
-        <p className="text-sm text-bone-dim">Restore to a fresh Docker installation using the offline restore command in the README. This avoids changing the signing secret while active processes are using it. Existing installations are never overwritten.</p>
-        <p className="text-sm text-bone-dim">Keep your backup password, destination environment settings and Cloudflare configuration separately. Do not publish backups.</p>
-      </div>
-      <div className="card space-y-2">
-        <h2 className="font-display text-xl font-semibold">Automatic backups</h2>
-        <p className="text-sm text-bone-dim">The default Docker backup service keeps nightly database dumps and a separate signing secret for 14 days. These are not encrypted portable exports. Protect the backups directory and copy it off-site.</p>
-      </div>
     </div>
   );
 }
