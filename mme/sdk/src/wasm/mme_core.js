@@ -27,6 +27,28 @@ export class BufferPlanner {
         return ret;
     }
     /**
+     * Bytes `lane` may still produce now, given `bytes_ahead` already held ahead of the playhead (appended +
+     * queued) and the largest fragment seen. Room is left for two fragments (one appending, one in flight), so a
+     * lane never pushes the SourceBuffer into the browser's own eviction. 0 = stop.
+     * @param {number} lane
+     * @param {number} bytes_ahead
+     * @param {number} max_chunk
+     * @returns {number}
+     */
+    byte_budget(lane, bytes_ahead, max_chunk) {
+        const ret = wasm.bufferplanner_byte_budget(this.__wbg_ptr, lane, bytes_ahead, max_chunk);
+        return ret;
+    }
+    /**
+     * Hard byte cap of a lane.
+     * @param {number} lane
+     * @returns {number}
+     */
+    cap(lane) {
+        const ret = wasm.bufferplanner_cap(this.__wbg_ptr, lane);
+        return ret;
+    }
+    /**
      * Preset per device class: 0 phone, 1 tablet, 2 desktop, 3 tv.
      * @param {number} _class
      * @returns {BufferPlanner}
@@ -34,6 +56,31 @@ export class BufferPlanner {
     static for_device(_class) {
         const ret = wasm.bufferplanner_for_device(_class);
         return BufferPlanner.__wrap(ret);
+    }
+    /**
+     * Planner sized from a [`MemoryBudget`] (device class, device memory, preferences).
+     * @param {MemoryBudget} b
+     * @returns {BufferPlanner}
+     */
+    static from_budget(b) {
+        _assertClass(b, MemoryBudget);
+        const ret = wasm.bufferplanner_from_budget(b.__wbg_ptr);
+        return BufferPlanner.__wrap(ret);
+    }
+    /**
+     * Network headroom: measured throughput over the stream's bitrate (both lanes). 0 = unknown.
+     * @returns {number}
+     */
+    headroom() {
+        const ret = wasm.bufferplanner_headroom(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    network_bps() {
+        const ret = wasm.bufferplanner_network_bps(this.__wbg_ptr);
+        return ret;
     }
     /**
      * `budget_bytes`: total bytes the page should hold ahead of the playhead across both lanes.
@@ -57,6 +104,22 @@ export class BufferPlanner {
         wasm.bufferplanner_observe(this.__wbg_ptr, lane, bytes, film_secs);
     }
     /**
+     * Network throughput measured by the reader (bits per second).
+     * @param {number} bps
+     */
+    observe_network(bps) {
+        wasm.bufferplanner_observe_network(this.__wbg_ptr, bps);
+    }
+    /**
+     * `film_secs` of film arrived on `lane` over `wall_secs` of real time while the lane was running.
+     * @param {number} lane
+     * @param {number} film_secs
+     * @param {number} wall_secs
+     */
+    observe_speed(lane, film_secs, wall_secs) {
+        wasm.bufferplanner_observe_speed(this.__wbg_ptr, lane, film_secs, wall_secs);
+    }
+    /**
      * The browser refused data on `lane`: aim lower from now on.
      * @param {number} lane
      */
@@ -64,11 +127,44 @@ export class BufferPlanner {
         wasm.bufferplanner_on_quota(this.__wbg_ptr, lane);
     }
     /**
+     * The film was sought: the next measurements describe a different part of the film.
+     */
+    on_seek() {
+        wasm.bufferplanner_on_seek(this.__wbg_ptr);
+    }
+    /**
+     * [`should_run`] with hysteresis and paused handling, for the pacing tick. Once a lane reaches its target it
+     * stays off until it has drained by [`refill_window`]; `paused_secs` > 600 (ten minutes paused) holds the
+     * buffer at `min_ahead` instead of filling to the full target (no data spent on a film nobody is watching).
+     * @param {number} lane
+     * @param {number} ahead
+     * @param {number} queued
+     * @param {number} this_end
+     * @param {number} other_end
+     * @param {boolean} other_active
+     * @param {number} paused_secs
+     * @returns {boolean}
+     */
+    pace(lane, ahead, queued, this_end, other_end, other_active, paused_secs) {
+        const ret = wasm.bufferplanner_pace(this.__wbg_ptr, lane, ahead, queued, this_end, other_end, other_active, paused_secs);
+        return ret !== 0;
+    }
+    /**
      * @param {number} lane
      * @returns {number}
      */
     rate(lane) {
         const ret = wasm.bufferplanner_rate(this.__wbg_ptr, lane);
+        return ret;
+    }
+    /**
+     * Seconds to let a full lane drain before producing again (low-water = target − refill). A fast link
+     * refills in big gulps rarely; a slow one tops up early so the buffer never runs low.
+     * @param {number} lane
+     * @returns {number}
+     */
+    refill_window(lane) {
+        const ret = wasm.bufferplanner_refill_window(this.__wbg_ptr, lane);
         return ret;
     }
     /**
@@ -94,6 +190,16 @@ export class BufferPlanner {
     should_run(lane, ahead, queued, this_end, other_end, other_active) {
         const ret = wasm.bufferplanner_should_run(this.__wbg_ptr, lane, ahead, queued, this_end, other_end, other_active);
         return ret !== 0;
+    }
+    /**
+     * Film seconds produced per second of real time (0 = not measured). Below 1 the lane can't keep up with
+     * playback: buffering is then the pipeline (network or decoder), not the buffer size.
+     * @param {number} lane
+     * @returns {number}
+     */
+    speed(lane) {
+        const ret = wasm.bufferplanner_speed(this.__wbg_ptr, lane);
+        return ret;
     }
     /**
      * @param {number} lane
@@ -312,6 +418,208 @@ export class Decision {
 }
 if (Symbol.dispose) Decision.prototype[Symbol.dispose] = Decision.prototype.free;
 
+export class DecodeGovernor {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        DecodeGovernorFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_decodegovernor_free(ptr, 0);
+    }
+    /**
+     * Output height to re-encode at (the source height until level 3).
+     * @returns {number}
+     */
+    height() {
+        const ret = wasm.decodegovernor_height(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    level() {
+        const ret = wasm.decodegovernor_level(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @param {number} content_fps
+     * @param {number} source_height
+     */
+    constructor(content_fps, source_height) {
+        const ret = wasm.decodegovernor_new(content_fps, source_height);
+        this.__wbg_ptr = ret;
+        DecodeGovernorFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Feed a measurement: `fps` decoded per busy second, `ahead` seconds buffered, at `now` (seconds).
+     * Returns STEP_DOWN when the next level should be applied (then read `skip_loop_filter` / `height`).
+     * @param {number} now
+     * @param {number} fps
+     * @param {number} ahead
+     * @returns {number}
+     */
+    observe(now, fps, ahead) {
+        const ret = wasm.decodegovernor_observe(this.__wbg_ptr, now, fps, ahead);
+        return ret;
+    }
+    /**
+     * Last decode rate fed in.
+     * @returns {number}
+     */
+    rate() {
+        const ret = wasm.decodegovernor_rate(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * FFmpeg `skip_loop_filter` value for this level: "default", "nonref" or "all".
+     * @returns {string}
+     */
+    skip_loop_filter() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.decodegovernor_skip_loop_filter(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Decode speed relative to real time (≥ 1 keeps up).
+     * @returns {number}
+     */
+    speed() {
+        const ret = wasm.decodegovernor_speed(this.__wbg_ptr);
+        return ret;
+    }
+}
+if (Symbol.dispose) DecodeGovernor.prototype[Symbol.dispose] = DecodeGovernor.prototype.free;
+
+/**
+ * Stereo downmixer with optional peak limiting. Input: planar f32 (`channels` planes of `frames` samples, one
+ * after the other). Output: planar stereo (`frames` left samples, then `frames` right samples). Sample rate and
+ * timing are untouched: one output frame per input frame, so timestamps carry over unchanged.
+ */
+export class Downmixer {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        DownmixerFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_downmixer_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    channels() {
+        const ret = wasm.downmixer_channels(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * `[l0, r0, l1, r1, ...]` per input channel.
+     * @returns {Float32Array}
+     */
+    coefficients() {
+        const ret = wasm.downmixer_coefficients(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * @returns {string}
+     */
+    layout() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.downmixer_layout(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Share of frames where the limiter had to pull the level down.
+     * @returns {number}
+     */
+    limited_ratio() {
+        const ret = wasm.downmixer_limited_ratio(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * The layout used (as a float mask).
+     * @returns {number}
+     */
+    mask() {
+        const ret = wasm.downmixer_mask(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Deepest gain reduction so far, in dB (0 = the limiter never acted).
+     * @returns {number}
+     */
+    max_reduction_db() {
+        const ret = wasm.downmixer_max_reduction_db(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * `mask`: FFmpeg channel mask (0 = unknown: the codec's default for this count). A float because JavaScript
+     * numbers carry the 38 bits FFmpeg uses exactly. `protect`: 0 limiter, 1 normalise, 2 none.
+     * @param {string} codec
+     * @param {number} channels
+     * @param {number} mask
+     * @param {number} sample_rate
+     * @param {number} lfe_gain
+     * @param {number} protect
+     */
+    constructor(codec, channels, mask, sample_rate, lfe_gain, protect) {
+        const val2 = +channels;
+        const val3 = +mask;
+        const val4 = +sample_rate;
+        const val5 = +lfe_gain;
+        const val6 = +protect;
+        const ptr0 = passStringToWasm0(codec, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.downmixer_new(ptr0, len0, val2, val3, val4, val5, val6);
+        this.__wbg_ptr = ret;
+        DownmixerFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Mix one block. `input.len()` must be `channels * frames`.
+     * @param {Float32Array | number[]} input
+     * @param {number} frames
+     * @returns {Float32Array}
+     */
+    process(input, frames) {
+        const val2 = +frames;
+        const ptr0 = passArrayF32ToWasm0(input, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.downmixer_process(this.__wbg_ptr, ptr0, len0, val2);
+        var v3 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v3;
+    }
+    /**
+     * Forget the limiter state (after a seek).
+     */
+    reset() {
+        wasm.downmixer_reset(this.__wbg_ptr);
+    }
+}
+if (Symbol.dispose) Downmixer.prototype[Symbol.dispose] = Downmixer.prototype.free;
+
 export class FrameStats {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -388,6 +696,125 @@ export class FrameStats {
     }
 }
 if (Symbol.dispose) FrameStats.prototype[Symbol.dispose] = FrameStats.prototype.free;
+
+/**
+ * Memory budget per device: bytes each SourceBuffer may hold ahead of the playhead, the reader's cache, and the
+ * time window. From the device class and `navigator.deviceMemory` (GB, rounded down by the browser to 0.25 … 8;
+ * 0 = unknown), within what browsers accept (Chrome: ~150 MB video and ~12 MB audio per SourceBuffer; low-memory
+ * Android: ~30 MB / ~2 MB; Safari's ManagedMediaSource decides itself and evicts under pressure).
+ */
+export class MemoryBudget {
+    static __wrap(ptr) {
+        const obj = Object.create(MemoryBudget.prototype);
+        obj.__wbg_ptr = ptr;
+        MemoryBudgetFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        MemoryBudgetFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_memorybudget_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get audio_bytes() {
+        const ret = wasm.__wbg_get_memorybudget_audio_bytes(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get cache_bytes() {
+        const ret = wasm.__wbg_get_memorybudget_cache_bytes(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Bytes the worker may have in flight to the main thread.
+     * @returns {number}
+     */
+    get inflight_bytes() {
+        const ret = wasm.__wbg_get_memorybudget_inflight_bytes(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get max_ahead() {
+        const ret = wasm.__wbg_get_memorybudget_max_ahead(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get min_ahead() {
+        const ret = wasm.__wbg_get_memorybudget_min_ahead(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get video_bytes() {
+        const ret = wasm.__wbg_get_memorybudget_video_bytes(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * `class`: 0 phone, 1 tablet, 2 desktop, 3 tv. `memory_gb`: navigator.deviceMemory (0 = unknown).
+     * `scale`: the viewer's buffering preference (0.5 "data saver" … 1 normal … 2 "long"): scales the time window
+     * and, up to the browser limits, the byte budgets.
+     * @param {number} _class
+     * @param {number} memory_gb
+     * @param {number} scale
+     * @returns {MemoryBudget}
+     */
+    static for_device(_class, memory_gb, scale) {
+        const ret = wasm.memorybudget_for_device(_class, memory_gb, scale);
+        return MemoryBudget.__wrap(ret);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set audio_bytes(arg0) {
+        wasm.__wbg_set_memorybudget_audio_bytes(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set cache_bytes(arg0) {
+        wasm.__wbg_set_memorybudget_cache_bytes(this.__wbg_ptr, arg0);
+    }
+    /**
+     * Bytes the worker may have in flight to the main thread.
+     * @param {number} arg0
+     */
+    set inflight_bytes(arg0) {
+        wasm.__wbg_set_memorybudget_inflight_bytes(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set max_ahead(arg0) {
+        wasm.__wbg_set_memorybudget_max_ahead(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set min_ahead(arg0) {
+        wasm.__wbg_set_memorybudget_min_ahead(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set video_bytes(arg0) {
+        wasm.__wbg_set_memorybudget_video_bytes(this.__wbg_ptr, arg0);
+    }
+}
+if (Symbol.dispose) MemoryBudget.prototype[Symbol.dispose] = MemoryBudget.prototype.free;
 
 export class PgsDecoder {
     __destroy_into_raw() {
@@ -781,6 +1208,37 @@ export function buffered_ahead(t, starts, ends) {
 }
 
 /**
+ * @param {number} mask
+ * @returns {string}
+ */
+export function channel_layout_name(mask) {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.channel_layout_name(mask);
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * The layout (FFmpeg mask, as a float) a decoder's output has when it only reports `channels`.
+ * @param {string} codec
+ * @param {number} channels
+ * @returns {number}
+ */
+export function default_channel_layout(codec, channels) {
+    const val2 = +channels;
+    const ptr0 = passStringToWasm0(codec, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.default_channel_layout(ptr0, len0, val2);
+    return ret;
+}
+
+/**
  * Where to jump to get past a hole near `t`, or NaN when there is nothing to do.
  *
  * A jump happens when `t` is outside every range (or within `edge` seconds of the end of the one it's in) and the
@@ -806,6 +1264,36 @@ export function gap_jump(t, starts, ends, max_gap) {
         throw e;
     }
     const ret = wasm.gap_jump(val3, ptr0, len0, ptr1, len1, val4);
+    return ret;
+}
+
+/**
+ * Start of a hole in a lane's buffer between the playhead and data already buffered further on (the browser
+ * evicted from the middle, or an append was lost), or NaN. Only holes starting within `horizon` seconds of `t`
+ * and wider than `min_hole` count: those will stall playback unless the lane re-fetches from there.
+ * @param {number} t
+ * @param {Float64Array | number[]} starts
+ * @param {Float64Array | number[]} ends
+ * @param {number} horizon
+ * @param {number} min_hole
+ * @returns {number}
+ */
+export function hole_ahead(t, starts, ends, horizon, min_hole) {
+    const val3 = +t;
+    const val4 = +horizon;
+    const val5 = +min_hole;
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArrayF64ToWasm0(starts, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArrayF64ToWasm0(ends, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 8, 8); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 8, 8); }
+        throw e;
+    }
+    const ret = wasm.hole_ahead(val3, ptr0, len0, ptr1, len1, val4, val5);
     return ret;
 }
 
@@ -922,9 +1410,18 @@ const CodecInfoFinalization = (typeof FinalizationRegistry === 'undefined')
 const DecisionFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_decision_free(ptr, 1));
+const DecodeGovernorFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_decodegovernor_free(ptr, 1));
+const DownmixerFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_downmixer_free(ptr, 1));
 const FrameStatsFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_framestats_free(ptr, 1));
+const MemoryBudgetFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_memorybudget_free(ptr, 1));
 const PgsDecoderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_pgsdecoder_free(ptr, 1));
@@ -941,9 +1438,28 @@ const VideoColorFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_videocolor_free(ptr, 1));
 
+function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new Error(`expected instance of ${klass.name}`);
+    }
+}
+
+function getArrayF32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
+}
+
+let cachedFloat32ArrayMemory0 = null;
+function getFloat32ArrayMemory0() {
+    if (cachedFloat32ArrayMemory0 === null || cachedFloat32ArrayMemory0.byteLength === 0) {
+        cachedFloat32ArrayMemory0 = new Float32Array(wasm.memory.buffer);
+    }
+    return cachedFloat32ArrayMemory0;
 }
 
 let cachedFloat64ArrayMemory0 = null;
@@ -970,6 +1486,13 @@ function getUint8ArrayMemory0() {
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+function passArrayF32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getFloat32ArrayMemory0().set(arg, ptr / 4);
     WASM_VECTOR_LEN = arg.length;
     return ptr;
 }
@@ -1052,6 +1575,7 @@ function __wbg_finalize_init(instance, module) {
     wasmInstance = instance;
     wasm = instance.exports;
     wasmModule = module;
+    cachedFloat32ArrayMemory0 = null;
     cachedFloat64ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();
