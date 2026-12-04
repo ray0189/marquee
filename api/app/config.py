@@ -17,6 +17,10 @@ class Config(BaseSettings):
     meili_url: str = "http://localhost:7700"
     meili_master_key: str = ""
     public_watch_url: str = "http://localhost:8080"
+    # PostgreSQL connections per process (2 API workers + the worker = 3 processes). Small defaults for a 1 vCPU /
+    # 2 GB server: at most 3 x (5 + 5) = 30 connections, well under PostgreSQL's default max_connections of 100.
+    db_pool_size: int = Field(5, ge=1, le=50)
+    db_max_overflow: int = Field(5, ge=0, le=50)
 
     # upstreams (keys can also be set later from the admin panel)
     torbox_api_key: str = ""

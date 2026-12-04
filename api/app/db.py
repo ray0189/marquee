@@ -6,7 +6,8 @@ from sqlalchemy.orm import DeclarativeBase
 
 from .config import cfg
 
-engine = create_async_engine(cfg.database_url, pool_pre_ping=True)
+_pool = {"pool_size": cfg.db_pool_size, "max_overflow": cfg.db_max_overflow} if cfg.database_url.startswith("postgresql") else {}
+engine = create_async_engine(cfg.database_url, pool_pre_ping=True, **_pool)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
