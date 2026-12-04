@@ -23,14 +23,31 @@ export interface ProbeAudio {
 }
 
 export type ToWorker =
-  | { t: "open"; src: string | Blob; backend?: "mediabunny" | "libav"; aacMse?: boolean; flacMse?: boolean; copyVideo?: string[] }
+  | {
+      t: "open";
+      src: string | Blob;
+      backend?: "mediabunny" | "libav";
+      aacMse?: boolean;
+      flacMse?: boolean;
+      copyVideo?: string[];
+      /** Read cache for the network reader (bytes; from the device's memory budget). */
+      cacheBytes?: number;
+      /** WebCodecs hint for the re-encode path. */
+      hw?: "prefer-hardware" | "prefer-software";
+      /** Don't use WebCodecs decoding: FFmpeg software only (preference softwareDecode = "always"). */
+      softwareOnly?: boolean;
+      /** Tone map HDR on the re-encode path (preference hdrToSdr != "never"). */
+      toneMap?: boolean;
+    }
+  /** Software-decode governor step: applied from the next run (the session restarts the lanes right after). */
+  | { t: "tune"; skipLoopFilter: string; height: number }
   | { t: "prepare"; copyable: boolean[]; aacMse: boolean; flacMse: boolean }
   | { t: "start"; lane: "video"; gen: number; at: number }
   | { t: "start"; lane: "audio"; gen: number; at: number; audioIndex: number; copy: boolean; duration: number }
   /** budget: bytes the lane may still send before the next pace message (the main thread's byte cap). */
   | { t: "pace"; lane: LaneKind; gen: number; run: boolean; budget?: number }
   | { t: "ack"; lane: LaneKind; gen: number; bytes: number } // appended: frees flow-control credit
-  | { t: "config"; maxInflight: number; trace: boolean }
+  | { t: "config"; maxInflight: number; trace: boolean; downmix?: { protect: "limiter" | "normalize" | "none"; lfe: number } }
   | { t: "stop"; lane: LaneKind }
   | { t: "fault"; lane: LaneKind; message: string } // testing: make the lane fail with this message
   | { t: "warm" } // load mediabunny now, before the first play
@@ -65,6 +82,13 @@ export type ToMain =
   | { t: "done"; lane: LaneKind; gen: number }
   | { t: "stopped"; lane: LaneKind }
   | { t: "reset-done" }
+  /** The converted audio track's source layout and which mixer turned it into stereo (diagnostics). */
+  | { t: "audio-layout"; layout: string; channels: number; impl: "wasm" | "js" }
+  /** Decode speed of the software/WebCodecs video path (FFmpeg backend): frames decoded per second of wall time
+   *  vs the film's frame rate, and the output height in use. */
+  | { t: "decode-rate"; fps: number; contentFps: number; height: number }
+  /** Network throughput measured by the FFmpeg path's range reader (bits per second) and its cache use. */
+  | { t: "net"; bps: number; cachedBytes: number }
   | { t: "trace"; msg: string }
   | { t: "sub"; track: number; start: number; end: number; data: ArrayBuffer; text?: string } // worker trace lines (shown with ?mme_diag=1)
   | { t: "error"; lane: LaneKind | null; gen: number; message: string };

@@ -15,9 +15,10 @@
 import { audioScore } from "./audio";
 import { MmeUnsupported } from "./errors";
 import { isManagedMse, msConstructor, mseEngineSupported } from "./platform";
-import { probeDecode, type DecodeCaps } from "./capabilities";
+import { probeDecode, reportThroughput, type DecodeCaps } from "./capabilities";
 import { loadCore, type MmeCore } from "./core";
 import { diagEnabled, MME_VERSION } from "./flags";
+import { bufferScale, downmixSettings, getPreferences, hardwareHint } from "./preferences";
 import type { LaneKind, ProbeSubtitle, ToMain, ToWorker } from "./protocol";
 import type { EngineSession, EngineStats, MmeAudio, TrackInfo } from "./types";
 import { returnWorker, takeWorker } from "./workers";
@@ -29,6 +30,8 @@ const OUT_CPS = { aac: "mp4a.40.2", flac: "flac" } as const;
 const BEHIND_BYTES = 15 * 1024 * 1024;
 const TICK_MS = 250;
 const STALL_MS = 12000;
+/** A hole this close ahead of the playhead, with data after it, is re-fetched (the browser evicted mid-buffer). */
+const HOLE_HORIZON = 30;
 const msTypeOk = (t: string) => !!msConstructor()?.isTypeSupported(t);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -41,8 +44,7 @@ const deviceClass = (): number => {
 };
 
 let genCounter = 0;
-/** Bytes a session may hold ahead per device class (phone, tablet, desktop, TV); same budgets as the Rust planner. */
-const LANE_BYTES = [80, 100, 120, 90].map((mb) => mb * 1024 * 1024);
+const deviceMemory = (): number => (typeof navigator !== "undefined" ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 0 : 0);
 
 class Lane {
   sb: SourceBuffer | null = null;
@@ -60,6 +62,12 @@ class Lane {
   chunks: { until: number; bytes: number }[] = [];
   /** Largest fragment seen (a fragment ends only at a key frame: ~14 MB for 4K with 10 s GOPs). */
   maxChunk = 0;
+  /** Throughput sampling: film time produced while the lane was allowed to run (speed = film s / wall s). */
+  speedFrom = 0;
+  speedUntil = 0;
+  speedWall = 0;
+  /** Last time a hole in this lane's buffer was re-fetched. */
+  lastHoleFix = 0;
   constructor(readonly kind: LaneKind) {}
   get index() {
     return this.kind === "video" ? 0 : 1;
@@ -116,6 +124,15 @@ export class MmeSession implements EngineSession {
   private probed = false;
   private gapsSkipped = 0;
   private lastRecovery = "";
+  private budget: ReturnType<MmeCore["MemoryBudget"]["for_device"]>;
+  private pausedSince = 0;
+  private holesRefilled = 0;
+  private audioLayout: { layout: string; channels: number; impl: "wasm" | "js" } | null = null;
+  private decodeRate: { fps: number; contentFps: number; height: number } | null = null;
+  private governor: InstanceType<MmeCore["DecodeGovernor"]> | null = null;
+  private netBps = 0;
+  private readCacheBytes = 0;
+  private prefs = getPreferences();
 
   get appended() {
     return this.lanes.reduce((n, l) => n + l.appended, 0);
@@ -124,12 +141,16 @@ export class MmeSession implements EngineSession {
   private constructor(private source: string | Blob, private startAt: number, private core: MmeCore) {
     this.url = URL.createObjectURL(this.mse);
     this.src = typeof source === "string" ? source : this.url;
-    this.planner = core.BufferPlanner.for_device(deviceClass());
+    // Memory budget from the device class, navigator.deviceMemory and the viewer's buffering preference: separate
+    // hard byte caps for the video and audio SourceBuffers, the reader cache, and the time window.
+    this.budget = core.MemoryBudget.for_device(deviceClass(), deviceMemory(), bufferScale(this.prefs));
+    if (this.prefs.bufferSeconds) this.budget.max_ahead = Math.max(this.budget.min_ahead, this.prefs.bufferSeconds);
+    this.planner = core.BufferPlanner.from_budget(this.budget);
     this.recovery = new core.Recovery();
     this.worker = takeWorker();
     this.worker.onmessage = (e: MessageEvent<ToMain>) => this.onMessage(e.data);
     // Phones get a smaller in-flight window (memory); desktops a larger one (fewer stalls on fast links).
-    this.post({ t: "config", maxInflight: (deviceClass() === 2 ? 8 : 4) * 1024 * 1024, trace: diagEnabled() });
+    this.post({ t: "config", maxInflight: this.budget.inflight_bytes, trace: diagEnabled(), downmix: downmixSettings(this.prefs) });
     this.worker.onerror = (e) => {
       e.preventDefault();
       this.workerBroken = true;
@@ -147,7 +168,7 @@ export class MmeSession implements EngineSession {
     if (!core) throw new Error("MME core unavailable");
     const abs = typeof src === "string" ? new URL(src, location.href).href : src; // workers resolve relative URLs against the script
     const s = new MmeSession(abs, startAt, core);
-    s.forceLibav = opts.backend === "libav";
+    s.forceLibav = opts.backend === "libav" || s.prefs.softwareDecode === "always";
     try {
       await s.probe(preferredLang);
     } catch (e) {
@@ -178,8 +199,11 @@ export class MmeSession implements EngineSession {
     // decode its video, FFmpeg takes over: other containers, and video decoded + re-encoded on the device.
     let p: ToMain = this.forceLibav
       ? { t: "probe", ok: false, reason: "FFmpeg backend requested" }
-      : ((await this.ask({ t: "open", src: this.source }, "probe").catch((e) => ({ t: "probe", ok: false, reason: String((e as Error)?.message ?? e) }))) as ToMain);
-    const videoOk = p.t === "probe" && p.ok && !!p.codec && msTypeOk(`video/mp4; codecs="${p.codec}"`);
+      : ((await this.ask({ t: "open", src: this.source, cacheBytes: this.budget.cache_bytes }, "probe").catch((e) => ({ t: "probe", ok: false, reason: String((e as Error)?.message ?? e) }))) as ToMain);
+    // HDR on an SDR display with hdrToSdr = "always": tone map on the device instead of trusting the browser.
+    const hdrDisplay = typeof matchMedia !== "undefined" && matchMedia("(dynamic-range: high)").matches;
+    const toneHere = p.t === "probe" && p.ok && p.hdr && !hdrDisplay && this.prefs.hdrToSdr === "always";
+    const videoOk = p.t === "probe" && p.ok && !!p.codec && msTypeOk(`video/mp4; codecs="${p.codec}"`) && !toneHere;
     if (!videoOk) {
       const first = p.t === "probe" && !p.ok ? p.reason : p.t === "probe" && p.ok ? `video ${p.codec || "?"} not playable here` : "";
       p = await this.ask(
@@ -189,13 +213,18 @@ export class MmeSession implements EngineSession {
           backend: "libav",
           aacMse: msTypeOk('audio/mp4; codecs="mp4a.40.2"'),
           flacMse: msTypeOk('audio/mp4; codecs="flac"'),
-          copyVideo: msTypeOk('video/mp4; codecs="avc1.640033"') ? ["*"] : [],
+          copyVideo: msTypeOk('video/mp4; codecs="avc1.640033"') && this.prefs.softwareDecode !== "always" ? ["*"] : [],
+          cacheBytes: this.budget.cache_bytes,
+          hw: hardwareHint(this.prefs),
+          softwareOnly: this.prefs.softwareDecode === "always",
+          toneMap: this.prefs.hdrToSdr !== "never",
         },
         "probe",
       );
       if (p.t !== "probe" || !p.ok) throw new MmeUnsupported(`${first}; FFmpeg: ${p.t === "probe" && !p.ok ? p.reason : "?"}`);
       this.backend = "libav";
       this.transcode = p.transcode ?? null;
+      if (this.transcode?.decoder === "software" && this.prefs.softwareDecode === "never") throw new MmeUnsupported("software decoding is turned off on this device");
       this.subtitleTracks = p.subtitles ?? [];
       this.fonts = (p.fonts ?? []).map((b) => new Uint8Array(b));
     }
@@ -212,6 +241,7 @@ export class MmeSession implements EngineSession {
     // Hardware decode check runs alongside; it only feeds diagnostics, never blocks the start.
     const bitrate = p.height >= 2000 ? 40e6 : p.height >= 1000 ? 10e6 : 4e6;
     void probeDecode(p.codec, p.width, p.height, p.fps || 24, bitrate).then((d) => (this.decode = d));
+    if (this.transcode) this.governor = new this.core.DecodeGovernor(p.fps || 24, p.height || 1080);
 
     if (this.backend === "libav") {
       // FFmpeg decodes every audio track; the worker already picked the encoder (AAC, else FLAC).
@@ -258,6 +288,15 @@ export class MmeSession implements EngineSession {
 
   private onMessage(m: ToMain) {
     if (m.t === "reset-done") return;
+    if (m.t === "audio-layout") return void (this.audioLayout = { layout: m.layout, channels: m.channels, impl: m.impl });
+    if (m.t === "net") {
+      this.netBps = m.bps;
+      this.readCacheBytes = m.cachedBytes;
+      this.planner.observe_network(m.bps);
+      reportThroughput(m.bps);
+      return;
+    }
+    if (m.t === "decode-rate") return void this.onDecodeRate(m);
     if (m.t === "trace") return void console.debug("[mme worker]", m.msg);
     if (m.t === "sub") {
       const e = { track: m.track, start: m.start, end: m.end, text: m.text, data: new Uint8Array(m.data) };
@@ -402,30 +441,62 @@ export class MmeSession implements EngineSession {
     }
   };
 
-  /** Pacing, gap jumping and the stall watchdog, four times a second. */
+  /** Pacing, hole refills, gap jumping and the stall watchdog, four times a second. */
   private onTick = () => {
     const v = this.video;
     if (!v || this.dead || !this.lanes.length || this.opening) return;
     const now = performance.now();
+    if (v.paused) this.pausedSince ||= now;
+    else this.pausedSince = 0;
+    const pausedSecs = this.pausedSince ? (now - this.pausedSince) / 1000 : 0;
     const [vl, al] = [this.laneOf("video"), this.laneOf("audio")];
+    const t = v.currentTime;
     for (const l of this.lanes) {
       if (l.done) continue;
       const other = l === vl ? al : vl;
       const rate = this.planner.rate(l.index);
       const queuedSecs = rate > 0 ? l.queued / rate : 0;
       // Memory, not playability: count everything buffered ahead, holes included (a hole at the playhead made this
-      // read 0, so the lane kept fetching past the browser's cap).
-      // Hard byte cap as well: right after a seek the bitrate estimate can be stale, and the time target alone let 4K
-      // overshoot Chrome's ~150 MB video cap (Chrome then evicts data ahead of the playhead, leaving holes).
-      const t = v.currentTime;
+      // read 0, so the lane kept fetching past the browser's cap). Exact bytes, from what was appended.
       l.chunks = l.chunks.filter((c) => c.until > t - 60);
       const bytesAhead = l.chunks.reduce((n, c) => (c.until > t ? n + c.bytes : n), 0) + l.queued;
-      // leave room for two of the largest fragments (one being appended, one in flight from the worker)
-      const cap = Math.max(16 * 1024 * 1024, LANE_BYTES[deviceClass()] * (l.kind === "video" ? 0.9 : 0.1) - 2 * l.maxChunk);
-      const run = bytesAhead < cap && this.planner.should_run(l.index, this.bufferedAheadTotal(l), queuedSecs, l.until, other?.until ?? 0, !!other && !other.done);
+      // Hard byte cap per lane (separate video/audio budgets, room for two fragments) as well as the time target:
+      // right after a seek the bitrate estimate can be stale, and the time target alone let 4K overshoot Chrome's
+      // ~150 MB video cap (Chrome then evicts data ahead of the playhead, leaving holes).
+      const budget = this.planner.byte_budget(l.index, bytesAhead, l.maxChunk);
+      const run = budget > 0 && this.planner.pace(l.index, this.bufferedAheadTotal(l), queuedSecs, l.until, other?.until ?? 0, !!other && !other.done, pausedSecs);
+      // Throughput: film seconds produced per wall second while the lane was allowed to run.
+      if (l.running && run) {
+        l.speedWall += TICK_MS / 1000;
+        if (l.speedWall >= 3) {
+          this.planner.observe_speed(l.index, l.until - l.speedFrom, l.speedWall);
+          l.speedFrom = l.until;
+          l.speedWall = 0;
+        }
+      } else {
+        l.speedFrom = l.until;
+        l.speedWall = 0;
+      }
       // Every tick: the run flag and how many bytes the worker may still send before it hears from us again.
       l.running = run;
-      this.post({ t: "pace", lane: l.kind, gen: l.gen, run, budget: Math.max(0, cap - bytesAhead) });
+      this.post({ t: "pace", lane: l.kind, gen: l.gen, run, budget });
+    }
+    // A hole ahead of the playhead with data after it: the browser evicted from the middle of the buffer (or an
+    // append was lost). Re-fetch from the hole now, while there is still time, instead of stalling into it.
+    if (!v.seeking) {
+      for (const l of this.lanes) {
+        if (now - l.lastHoleFix < 10000) continue;
+        const r = this.ranges(l);
+        if (!r || r.starts.length < 2) continue;
+        const hole = this.core.hole_ahead(t, r.starts, r.ends, HOLE_HORIZON, 1.0);
+        if (Number.isNaN(hole) || l.until <= hole) continue;
+        l.lastHoleFix = now;
+        this.holesRefilled++;
+        console.info("[mme] refilling a hole in the", l.kind, "buffer at", hole.toFixed(2));
+        const run = this.backend === "libav" ? this.restart(hole) : this.restartLaneFrom(l, hole);
+        void run.catch((e) => this.fail(e));
+        return;
+      }
     }
     if (v.seeking || v.paused || v.readyState >= 3) return;
     // Waiting with data just past a hole: jump it.
@@ -461,6 +532,38 @@ export class MmeSession implements EngineSession {
     for (let i = 0; i < b.length; i++) if (t >= b.start(i) - 0.05 && t <= b.end(i) - 0.5) return true;
     return false;
   }
+  private ranges(l: Lane): { starts: Float64Array; ends: Float64Array } | null {
+    let b: TimeRanges | undefined;
+    try {
+      b = l.sb?.buffered;
+    } catch {
+      return null;
+    }
+    if (!b) return null;
+    const starts = new Float64Array(b.length);
+    const ends = new Float64Array(b.length);
+    for (let i = 0; i < b.length; i++) {
+      starts[i] = b.start(i);
+      ends[i] = b.end(i);
+    }
+    return { starts, ends };
+  }
+
+  /** Restart one lane at `at` without clearing what it has buffered before `at` (hole refill). */
+  private async restartLaneFrom(l: Lane, at: number) {
+    this.stopLane(l);
+    await l.chain.catch(() => undefined);
+    await this.idle(l);
+    // drop what is buffered from the hole on (it will be fetched again, contiguously), keep what's before it
+    await this.removeRange(l, at, Infinity);
+    l.done = false;
+    l.until = at;
+    l.obsUntil = 0;
+    l.chunks = l.chunks.filter((c) => c.until <= at);
+    this.planner.on_seek();
+    this.startLane(l, at);
+  }
+
   /** Seconds buffered anywhere after the playhead on this lane (holes don't stop the count). */
   private bufferedAheadTotal(l: Lane): number {
     const v = this.video;
@@ -507,6 +610,7 @@ export class MmeSession implements EngineSession {
   }
 
   private async restart(at: number) {
+    this.planner.on_seek();
     for (const l of this.lanes) this.stopLane(l);
     for (const l of this.lanes) await l.chain.catch(() => undefined);
     await this.begin(at);
@@ -533,6 +637,8 @@ export class MmeSession implements EngineSession {
     l.until = start;
     l.obsUntil = 0;
     l.chunks = [];
+    l.speedFrom = start;
+    l.speedWall = 0;
   }
 
   private async begin(at: number) {
@@ -575,6 +681,20 @@ export class MmeSession implements EngineSession {
       const a = this.audios[this.audioIndex];
       this.post({ t: "start", lane: "audio", gen: l.gen, at: start, audioIndex: a.index, copy: a.copy, duration: this.duration });
     }
+  }
+
+  /** Software decode can't keep up (FFmpeg path): step the governor down and restart at the same second. */
+  private onDecodeRate(m: { fps: number; contentFps: number; height: number }) {
+    this.decodeRate = { fps: m.fps, contentFps: m.contentFps, height: m.height };
+    const g = this.governor;
+    const vl = this.laneOf("video");
+    if (!g || !vl || !this.video || this.video.paused) return;
+    if (g.observe(performance.now() / 1000, m.fps, this.laneAhead(vl)) !== 1) return;
+    const skip = g.skip_loop_filter();
+    const h = g.height();
+    console.info(`[mme] software decode at ${m.fps.toFixed(1)} fps < ${m.contentFps.toFixed(1)}: level ${g.level()} (deblocking ${skip}, ${h}p)`);
+    this.post({ t: "tune", skipLoopFilter: skip, height: h < (this.info.height || h) ? h : 0 });
+    void this.restart(this.video.currentTime).catch((e) => this.fail(e));
   }
 
   // --- recovery --------------------------------------------------------------------------------
@@ -676,6 +796,9 @@ export class MmeSession implements EngineSession {
   }
 
   stats(): EngineStats {
+    const MB = 1048576;
+    const t = this.video?.currentTime ?? 0;
+    const headroom = this.planner.headroom();
     return {
       engine: "mme",
       version: MME_VERSION,
@@ -687,10 +810,13 @@ export class MmeSession implements EngineSession {
         ahead: this.laneAhead(l),
         target: this.planner.ahead_target(l.index),
         rateKBps: this.planner.rate(l.index) / 1024,
-        appendedMB: l.appended / 1048576,
+        appendedMB: l.appended / MB,
         queuedKB: l.queued / 1024,
         done: l.done,
         running: l.running,
+        speed: this.planner.speed(l.index),
+        bytesAheadMB: (l.chunks.reduce((n, c) => (c.until > t ? n + c.bytes : n), 0) + l.queued) / MB,
+        capMB: this.planner.cap(l.index) / MB,
       })),
       recoveries: this.recoveries,
       gapsSkipped: this.gapsSkipped,
@@ -699,6 +825,12 @@ export class MmeSession implements EngineSession {
       video: { width: this.info.width, height: this.info.height, fps: this.info.fps, hdr: this.info.hdr },
       decode: this.decode,
       workerMs: this.info.workerMs,
+      budget: { videoMB: this.budget.video_bytes / MB, audioMB: this.budget.audio_bytes / MB, readCacheMB: this.budget.cache_bytes / MB, minAhead: this.budget.min_ahead, maxAhead: this.budget.max_ahead },
+      network: { measuredMbps: this.netBps ? this.netBps / 1e6 : null, headroom: headroom || null, readCachedMB: this.readCacheBytes / MB },
+      audioMix: this.audioLayout,
+      decodeRate: this.decodeRate ? { ...this.decodeRate, level: this.governor?.level() ?? 0 } : null,
+      holesRefilled: this.holesRefilled,
+      paused: !!this.video?.paused,
     };
   }
 
@@ -721,6 +853,8 @@ export class MmeSession implements EngineSession {
     try {
       this.planner.free();
       this.recovery.free();
+      this.budget.free();
+      this.governor?.free();
     } catch {
       /* already freed */
     }

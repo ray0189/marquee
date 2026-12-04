@@ -12,10 +12,11 @@
  * Input is read with HTTP range requests (or from a Blob) through a libav.js block device with read-ahead.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import type { EncodedVideoPacketSource, Output, VideoSampleSource, AudioSampleSource } from "mediabunny";
+import type { AudioSample, EncodedVideoPacketSource, Output, VideoSampleSource, AudioSampleSource } from "mediabunny";
 import { LEGACY_VIDEO, loadLibav, MODERN_VIDEO, PIX_FMT, secondsToI64, tsSeconds, type LibAV } from "./codecs/libav";
 import type { LaneKind, ProbeAudio, ProbeSubtitle, ToMain } from "./protocol";
 import type { Presenter } from "./render/presenter";
+import { stereoProcess, type DownmixProtect } from "./downmix";
 
 type MB = typeof import("mediabunny");
 
@@ -45,56 +46,128 @@ interface StreamInfo {
   disposition: number;
 }
 
-const READ_CHUNK = 1 << 20; // 1 MiB range requests
-const CACHE_CHUNKS = 48; // ~48 MiB read cache
+const READ_CHUNK = 2 << 20; // 2 MiB range requests (1 MiB capped a 100 ms-RTT link at ~80 Mbit/s, below 4K remuxes)
+const READ_AHEAD = 4; // chunks fetched ahead, in parallel, while reading sequentially (8 MiB in flight)
+const CACHE_BYTES = 48 << 20; // read cache, LRU
 
-/** Range reader with a small LRU of 1 MiB chunks. */
-class RangeReader {
+const isAbort = (e: unknown) => (e as Error)?.name === "AbortError";
+
+/**
+ * HTTP range reader for the FFmpeg demuxer. Sequential reads (playback) fetch READ_AHEAD chunks ahead in
+ * parallel, so throughput isn't bound by one request's round trip; random reads (probing, seeks) fetch only what
+ * is asked. Speculative fetches are cancelled (AbortController) when a run stops or seeks; reads the demuxer is
+ * waiting on are never cancelled (it would see a truncated file). Throughput is measured for diagnostics and
+ * the buffer planner.
+ */
+export class RangeReader {
   size = 0;
   private cache = new Map<number, Uint8Array>();
-  constructor(private src: string | Blob) {}
+  private inflight = new Map<number, { p: Promise<Uint8Array>; ctl: AbortController; speculative: boolean }>();
+  private last = -2;
+  private maxChunks: number;
+  /** Measured network throughput, bits per second (EWMA over completed range requests). */
+  measuredBps = 0;
+  bytesFetched = 0;
+  constructor(private src: string | Blob, cacheBytes = CACHE_BYTES, private fetchImpl: typeof fetch = (...a) => fetch(...a)) {
+    this.maxChunks = Math.max(READ_AHEAD + 2, Math.floor(cacheBytes / READ_CHUNK));
+  }
 
   async init() {
     if (typeof this.src !== "string") {
       this.size = this.src.size;
       return;
     }
-    const r = await fetch(this.src, { headers: { Range: "bytes=0-0" } });
+    const r = await this.fetchImpl(this.src, { headers: { Range: "bytes=0-0" } });
     const cr = r.headers.get("content-range");
     this.size = cr ? Number(cr.split("/")[1]) : Number(r.headers.get("content-length") ?? 0);
     await r.body?.cancel().catch(() => undefined);
     if (!this.size) throw new Error("network: size unknown (no range support)");
   }
 
+  /** Cancel read-ahead (a run stopped or seeks elsewhere). */
+  abort() {
+    for (const [i, f] of this.inflight) {
+      if (!f.speculative) continue;
+      f.ctl.abort();
+      this.inflight.delete(i);
+    }
+    this.last = -2;
+  }
+
+  get cachedBytes() {
+    let n = 0;
+    for (const c of this.cache.values()) n += c.byteLength;
+    return n;
+  }
+
+  private fetchChunk(i: number, speculative: boolean): Promise<Uint8Array> {
+    const ctl = new AbortController();
+    const start = i * READ_CHUNK;
+    const end = Math.min(this.size, start + READ_CHUNK) - 1;
+    const p = (async () => {
+      if (typeof this.src !== "string") return new Uint8Array(await this.src.slice(start, end + 1).arrayBuffer());
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          const t0 = performance.now();
+          const r = await this.fetchImpl(this.src, { headers: { Range: `bytes=${start}-${end}` }, signal: ctl.signal });
+          if (!r.ok && r.status !== 206) throw new Error(`network: HTTP ${r.status}`);
+          const data = new Uint8Array(await r.arrayBuffer());
+          const secs = (performance.now() - t0) / 1000;
+          if (secs > 0.005 && data.byteLength > 256 * 1024) {
+            const bps = (data.byteLength * 8) / secs;
+            this.measuredBps = this.measuredBps ? this.measuredBps * 0.7 + bps * 0.3 : bps;
+          }
+          this.bytesFetched += data.byteLength;
+          return data;
+        } catch (e) {
+          if (isAbort(e)) throw e;
+          lastErr = e;
+          await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
+        }
+      }
+      throw lastErr;
+    })();
+    const entry = { p, ctl, speculative };
+    this.inflight.set(i, entry);
+    p.then(
+      (d) => {
+        if (this.inflight.get(i) === entry) this.inflight.delete(i);
+        this.cache.set(i, d);
+        while (this.cache.size > this.maxChunks) this.cache.delete(this.cache.keys().next().value!);
+      },
+      () => {
+        if (this.inflight.get(i) === entry) this.inflight.delete(i);
+      },
+    );
+    return p;
+  }
+
   private async chunk(i: number): Promise<Uint8Array> {
+    const sequential = i === this.last || i === this.last + 1;
+    this.last = i;
+    if (sequential) {
+      const lastChunk = Math.ceil(this.size / READ_CHUNK) - 1;
+      for (let k = i + 1; k <= Math.min(lastChunk, i + READ_AHEAD); k++) {
+        if (!this.cache.has(k) && !this.inflight.has(k)) void this.fetchChunk(k, true).catch(() => undefined);
+      }
+    }
     const hit = this.cache.get(i);
     if (hit) {
       this.cache.delete(i);
       this.cache.set(i, hit);
       return hit;
     }
-    const start = i * READ_CHUNK;
-    const end = Math.min(this.size, start + READ_CHUNK) - 1;
-    let data: Uint8Array;
-    if (typeof this.src !== "string") data = new Uint8Array(await this.src.slice(start, end + 1).arrayBuffer());
-    else {
-      let lastErr: unknown;
-      for (let attempt = 0; attempt < 4; attempt++) {
-        try {
-          const r = await fetch(this.src, { headers: { Range: `bytes=${start}-${end}` } });
-          if (!r.ok && r.status !== 206) throw new Error(`network: HTTP ${r.status}`);
-          data = new Uint8Array(await r.arrayBuffer());
-          break;
-        } catch (e) {
-          lastErr = e;
-          await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
-        }
+    const f = this.inflight.get(i);
+    if (f) {
+      f.speculative = false; // the demuxer needs it now: never cancel it
+      try {
+        return await f.p;
+      } catch (e) {
+        if (!isAbort(e)) throw e;
       }
-      if (!data!) throw lastErr;
     }
-    this.cache.set(i, data);
-    if (this.cache.size > CACHE_CHUNKS) this.cache.delete(this.cache.keys().next().value!);
-    return data;
+    return this.fetchChunk(i, false);
   }
 
   async read(pos: number, len: number): Promise<Uint8Array> {
@@ -123,18 +196,42 @@ function avcCodecString(ex: Uint8Array | undefined): string | null {
 }
 
 /** WebCodecs config for a stream, if this browser's VideoDecoder can take it. */
-async function webCodecsConfig(s: StreamInfo): Promise<VideoDecoderConfig | null> {
+async function webCodecsConfig(s: StreamInfo, hw: "prefer-hardware" | "prefer-software"): Promise<VideoDecoderConfig | null> {
   if (typeof VideoDecoder === "undefined") return null;
   const ex: Uint8Array | undefined = s.par.extradata;
   const codec =
     s.codec === "h264" ? avcCodecString(ex) : s.codec === "hevc" ? (ex && ex[0] === 1 ? "hvc1.1.6.L153.B0" : null) : s.codec === "vp8" ? "vp8" : s.codec === "vp9" ? "vp09.00.51.08" : s.codec === "av1" ? "av01.0.13M.08" : null;
   if (!codec) return null;
-  const cfg: VideoDecoderConfig = { codec, codedWidth: s.par.width, codedHeight: s.par.height, hardwareAcceleration: "prefer-hardware", ...(ex && s.codec !== "vp8" && s.codec !== "vp9" ? { description: ex } : {}) };
+  const cfg: VideoDecoderConfig = { codec, codedWidth: s.par.width, codedHeight: s.par.height, hardwareAcceleration: hw, ...(ex && s.codec !== "vp8" && s.codec !== "vp9" ? { description: ex } : {}) };
   try {
     return (await VideoDecoder.isConfigSupported(cfg)).supported ? cfg : null;
   } catch {
     return null;
   }
+}
+
+export interface OpenOpts {
+  aacMse: boolean;
+  flacMse: boolean;
+  copyVideo: string[];
+  cacheBytes?: number;
+  hw?: "prefer-hardware" | "prefer-software";
+  softwareOnly?: boolean;
+  toneMap?: boolean;
+}
+
+/** Output size for the re-encode: square pixels (anamorphic sources stretched to their display width), capped at
+ *  `maxHeight` (software-decode governor), even dimensions. */
+export function outputSize(w: number, h: number, sar: [number, number], maxHeight: number): { width: number; height: number } {
+  const [n, d] = sar[0] > 0 && sar[1] > 0 ? sar : [1, 1];
+  let dw = (w * n) / d;
+  let dh = h;
+  if (maxHeight > 0 && dh > maxHeight) {
+    dw = (dw * maxHeight) / dh;
+    dh = maxHeight;
+  }
+  const even = (x: number) => Math.max(2, Math.round(x / 2) * 2);
+  return { width: even(dw), height: even(dh) };
 }
 
 /** Font attachments: ttf/otf codec, a font MIME type, or a font file name. */
@@ -167,14 +264,25 @@ export class LibavBackend {
   private running: Promise<void> = Promise.resolve();
   private swDecoders = new Map<string, LibAV>();
   private audioDec: LibAV | null = null;
+  private downmix: { protect: DownmixProtect; lfe: number } = { protect: "limiter", lfe: 0 };
 
-  private constructor(src: string | Blob, private host: BackendHost) {
-    this.reader = new RangeReader(src);
+  private hw: "prefer-hardware" | "prefer-software";
+  private toneMap: boolean;
+  /** Software-decode governor settings (see mme/core/src/governor.rs), applied from the next run. */
+  private skipLoopFilter = "default";
+  private maxHeight = 0;
+  /** Pixel aspect ratio of the source (anamorphic DVD/HDV), from the FFmpeg decoder. */
+  private sar: [number, number] = [1, 1];
+
+  private constructor(src: string | Blob, private host: BackendHost, opts: OpenOpts) {
+    this.reader = new RangeReader(src, opts.cacheBytes ?? CACHE_BYTES);
+    this.hw = opts.hw ?? "prefer-hardware";
+    this.toneMap = opts.toneMap ?? true;
   }
 
-  static async open(src: string | Blob, host: BackendHost, opts: { aacMse: boolean; flacMse: boolean; copyVideo: string[] }): Promise<{ backend: LibavBackend; probe: Extract<ToMain, { t: "probe"; ok: true }> }> {
+  static async open(src: string | Blob, host: BackendHost, opts: OpenOpts): Promise<{ backend: LibavBackend; probe: Extract<ToMain, { t: "probe"; ok: true }> }> {
     const t0 = performance.now();
-    const b = new LibavBackend(src, host);
+    const b = new LibavBackend(src, host, opts);
     await b.reader.init();
     const lav = (b.demux = await loadLibav("mme-demux"));
     lav.onblockread = (name: string, pos: number, len: number) => {
@@ -252,7 +360,7 @@ export class LibavBackend {
     b.copyVideo = !!avc && (opts.copyVideo.includes("*") || opts.copyVideo.includes(avc));
     let transcode: { from: string; decoder: "webcodecs" | "software" } | undefined;
     if (!b.copyVideo) {
-      b.wcConfig = await webCodecsConfig(v);
+      b.wcConfig = opts.softwareOnly ? null : await webCodecsConfig(v, b.hw);
       if (!b.wcConfig && !LEGACY_VIDEO.has(v.codec) && !MODERN_VIDEO.has(v.codec)) throw new Error(`unsupported: no decoder for ${v.codec}`);
       transcode = { from: v.codec, decoder: b.wcConfig ? "webcodecs" : "software" };
       if (typeof VideoEncoder === "undefined") throw new Error("unsupported: no video encoder in this browser");
@@ -328,6 +436,23 @@ export class LibavBackend {
 
   stop() {
     this.runId++;
+    this.reader.abort();
+  }
+
+  setDownmix(d: { protect: DownmixProtect; lfe: number }) {
+    this.downmix = d;
+  }
+
+  /** Software-decode governor step (applies from the next run; the session restarts the lanes). */
+  tune(skipLoopFilter: string, maxHeight: number) {
+    this.skipLoopFilter = skipLoopFilter;
+    this.maxHeight = maxHeight;
+    this.host.trace(`decode governor: skip_loop_filter=${skipLoopFilter}, max height ${maxHeight}`);
+  }
+
+  /** Network/cache figures for diagnostics. */
+  netStats() {
+    return { bps: this.reader.measuredBps, cachedBytes: this.reader.cachedBytes };
   }
 
   private async swDecoder(codec: string): Promise<LibAV> {
@@ -386,27 +511,54 @@ export class LibavBackend {
     let aEnc: AudioSampleSource | null = null;
     const v = this.video!;
     const vtb = v.tb;
+    // Video decoder first: the FFmpeg decoder knows the pixel aspect ratio, which sizes the encoder.
+    let wc: VideoDecoder | null = null;
+    const wcFrames: VideoFrame[] = [];
+    let sw: { lib: LibAV; c: number; pkt: number; frame: number } | null = null;
+    if (vGen !== undefined && !this.copyVideo) {
+      if (this.wcConfig) {
+        wc = new VideoDecoder({ output: (f) => wcFrames.push(f), error: (e) => host.trace(`webcodecs decode error ${e.message}`) });
+        wc.configure(this.wcConfig);
+      } else {
+        const lib = await this.swDecoder(v.codec);
+        const [, c, pkt, frame] = await lib.ff_init_decoder(v.codecId, { codecpar: v.par, time_base: vtb }); // by codec id: decoder names differ (flv1 -> "flv")
+        sw = { lib, c, pkt, frame };
+        const sn = await lib.AVCodecContext_sample_aspect_ratio_num(c).catch(() => 0);
+        const sd = await lib.AVCodecContext_sample_aspect_ratio_den(c).catch(() => 0);
+        if (sn > 0 && sd > 0 && Math.abs(sn / sd - 1) > 0.01) this.sar = [sn, sd];
+        // Governor: skipping the deblocking filter is a decode-time option (H.264/HEVC/VC-1/MPEG-4 honour it).
+        if (this.skipLoopFilter !== "default") {
+          const r = await lib.av_opt_set(c, "skip_loop_filter", this.skipLoopFilter, 0).catch(() => -1);
+          host.trace(`skip_loop_filter=${this.skipLoopFilter}: ${r < 0 ? "not supported" : "on"}`);
+        }
+      }
+    }
     if (vGen !== undefined) {
       vOut = mkOut("video", vGen, vUntil);
       if (this.copyVideo) {
         vCopy = new mb.EncodedVideoPacketSource("avc");
         vOut.addVideoTrack(vCopy);
       } else {
+        const out = outputSize(v.par.width, v.par.height, this.sar, this.maxHeight);
+        const resize = out.width !== v.par.width || out.height !== v.par.height;
+        if (resize) host.trace(`re-encode at ${out.width}x${out.height} (source ${v.par.width}x${v.par.height}, SAR ${this.sar.join(":")})`);
         vEnc = new mb.VideoSampleSource({
           codec: "avc",
-          fullCodecString: this.outCodec(v.par.width, v.par.height),
+          fullCodecString: this.outCodec(Math.max(out.width, v.par.width), Math.max(out.height, v.par.height)),
           bitrate: mb.QUALITY_HIGH,
           keyFrameInterval: 2,
           latencyMode: "realtime",
-          hardwareAcceleration: "prefer-hardware",
-        });
+          hardwareAcceleration: this.hw,
+          ...(resize ? { transform: { width: out.width, height: out.height, fit: "fill" as const } } : {}),
+        } as ConstructorParameters<typeof mb.VideoSampleSource>[0]);
         vOut.addVideoTrack(vEnc);
       }
       await vOut.start();
     }
     if (aGen !== undefined && aStream && this.encoder) {
       aOut = mkOut("audio", aGen, aUntil);
-      aEnc = new mb.AudioSampleSource({ codec: this.encoder, bitrate: 192_000, transform: { numberOfChannels: 2 } } as any);
+      // Mixed to stereo by MME's layout-aware mixer below (with the frame's real channel mask), not by mediabunny.
+      aEnc = new mb.AudioSampleSource({ codec: this.encoder, bitrate: 192_000 } as any);
       aOut.addAudioTrack(aEnc);
       await aOut.start();
     }
@@ -430,20 +582,7 @@ export class LibavBackend {
       }
     };
 
-    // video: WebCodecs or FFmpeg software decoder, frames -> VideoSample -> H.264 encoder
-    let wc: VideoDecoder | null = null;
-    const wcFrames: VideoFrame[] = [];
-    let sw: { lib: LibAV; c: number; pkt: number; frame: number } | null = null;
-    if (vEnc) {
-      if (this.wcConfig) {
-        wc = new VideoDecoder({ output: (f) => wcFrames.push(f), error: (e) => host.trace(`webcodecs decode error ${e.message}`) });
-        wc.configure(this.wcConfig);
-      } else {
-        const lib = await this.swDecoder(v.codec);
-        const [, c, pkt, frame] = await lib.ff_init_decoder(v.codecId, { codecpar: v.par, time_base: vtb }); // by codec id: decoder names differ (flv1 -> "flv")
-        sw = { lib, c, pkt, frame };
-      }
-    }
+    // video: WebCodecs or FFmpeg software decoder (created above), frames -> VideoSample -> H.264 encoder
     let ad: { c: number; pkt: number; frame: number; tb: [number, number] } | null = null;
     if (aEnc && aStream) {
       this.audioDec ??= await loadLibav("mme-audio");
@@ -454,8 +593,9 @@ export class LibavBackend {
     // HDR (PQ / HLG) sources re-encoded to 8-bit SDR H.264 are tone mapped on the GPU first (BT.2390, BT.2020 ->
     // BT.709); without this PQ code values would be shown as BT.709 gamma (washed out, wrong colours).
     let tone: { canvas: OffscreenCanvas; p: Presenter } | null = null;
+    let tonedDestroyed = false;
     const hdrSource = v.par.color_trc === 16 || v.par.color_trc === 18;
-    if (vEnc && hdrSource && typeof OffscreenCanvas !== "undefined") {
+    if (vEnc && hdrSource && this.toneMap && typeof OffscreenCanvas !== "undefined") {
       try {
         const { createPresenter } = await import("./render/presenter");
         const canvas = new OffscreenCanvas(v.par.width || 1920, v.par.height || 1080);
@@ -469,6 +609,23 @@ export class LibavBackend {
     }
     const { colorFromFfmpeg } = hdrSource ? await import("./render/color") : { colorFromFfmpeg: null };
 
+    // Decode-rate measurement for the governor: frames per second of busy time (waiting on the pacing gate excluded).
+    let decoded = 0;
+    let busyMs = 0;
+    let lastReport = performance.now();
+    const contentFps = v.par.framerate_num && v.par.framerate_den ? v.par.framerate_num / v.par.framerate_den : 0;
+    const report = () => {
+      const now = performance.now();
+      if (now - lastReport < 2000) return;
+      lastReport = now;
+      const n = this.reader.measuredBps;
+      if (n > 0) host.post({ t: "net", bps: n, cachedBytes: this.reader.cachedBytes });
+      if (vEnc && decoded > 0 && busyMs > 500) {
+        host.post({ t: "decode-rate", fps: (decoded * 1000) / busyMs, contentFps, height: outputSize(v.par.width, v.par.height, this.sar, this.maxHeight).height });
+        decoded = 0;
+        busyMs = 0;
+      }
+    };
     const encodeFrame = async (f: VideoFrame) => {
       if (tone && !(f as VideoFrame & { __mmeTone?: boolean }).__mmeTone) {
         // WebCodecs-decoded HDR frame: draw (zero-copy) and take the SDR result
@@ -483,6 +640,7 @@ export class LibavBackend {
         return;
       }
       vLastEnc = t;
+      decoded++;
       startVideo(t);
       vUntil.v = t;
       const sample = new mb.VideoSample(f, { timestamp: t - vBase });
@@ -540,6 +698,8 @@ export class LibavBackend {
       } as VideoFrameBufferInit);
     };
 
+    let mix: (((s: AudioSample) => AudioSample) & { dispose(): void }) | null = null;
+    let mixMask = -1;
     const audioFramesToSamples = async (frames: any[]) => {
       for (const fr of frames) {
         const t = T(fr.pts, fr.ptshi, ad!.tb);
@@ -565,125 +725,149 @@ export class LibavBackend {
         } else data = fr.data;
         const s = new mb.AudioSample({ data: data as any, format: fmtName as any, numberOfChannels: ch, sampleRate: fr.sample_rate, timestamp: t - aBase });
         void n;
-        await aEnc!.add(s);
+        // FFmpeg reports the real layout (low 32 bits of the channel mask), so 5.1(back) vs 5.1(side), quad vs 4.0
+        // etc. are known exactly; the per-codec default is only used when the mask is missing.
+        const mask = typeof fr.channel_layout === "number" ? fr.channel_layout >>> 0 : 0;
+        if (!mix || mixMask !== mask) {
+          mix?.dispose();
+          mixMask = mask;
+          mix = stereoProcess<AudioSample>(mb.AudioSample, { codec: aStream!.codec, mask, ...this.downmix, onLayout: (i) => host.post({ t: "audio-layout", ...i }) });
+        }
+        const st = mix!(s);
+        await aEnc!.add(st);
+        st.close();
         s.close();
       }
     };
 
-    // --- demux loop ---------------------------------------------------------------------------------------------
-    const subIndex = new Map(this.subs.map((s, i) => [s.index, i]));
-    let eof = false;
-    let batches = 0;
-    let abatches = 0;
-    while (live() && !eof) {
-      if (vGen !== undefined) await host.gate("video", vGen);
-      if (aGen !== undefined && aEnc) await host.gate("audio", aGen);
-      if (!live()) break;
-      const [res, packets] = await lav.ff_read_frame_multi(this.fmt, this.pkt, { limit: 512 * 1024 });
-      this.consumed = true;
-      if (this.ioError) {
-        const e = this.ioError;
-        this.ioError = null;
-        throw new Error(e);
-      }
-      if (res === lav.AVERROR_EOF) eof = true;
-      else if (res !== 0 && res !== -lav.EAGAIN) throw new Error(`network: demux error ${res}`);
+    // Decoders, the mixer and GPU resources are released on every exit (end, stop, or error): a WebCodecs decoder
+    // left open after a failed run kept its hardware slot until the worker was recycled.
+    try {
+      // --- demux loop ---------------------------------------------------------------------------------------------
+      const subIndex = new Map(this.subs.map((s, i) => [s.index, i]));
+      let eof = false;
+      let batches = 0;
+      let abatches = 0;
+      while (live() && !eof) {
+        if (vGen !== undefined) await host.gate("video", vGen);
+        if (aGen !== undefined && aEnc) await host.gate("audio", aGen);
+        if (!live()) break;
+        const busyFrom = performance.now();
+        const [res, packets] = await lav.ff_read_frame_multi(this.fmt, this.pkt, { limit: 512 * 1024 });
+        this.consumed = true;
+        if (this.ioError) {
+          const e = this.ioError;
+          this.ioError = null;
+          throw new Error(e);
+        }
+        if (res === lav.AVERROR_EOF) eof = true;
+        else if (res !== 0 && res !== -lav.EAGAIN) throw new Error(`network: demux error ${res}`);
 
-      // video
-      const vp: any[] = (packets[v.index] ?? []) as any[];
-      if (vGen !== undefined && vp.length) {
-        if (vCopy) {
-          for (const pk of vp) {
-            const key = !!(pk.flags & 1);
-            if (!firstKeySeen && !key) continue;
-            firstKeySeen = true;
-            const t = T(pk.pts, pk.ptshi, vtb);
-            const dts = T(pk.dts, pk.dtshi, vtb);
-            const ts = Number.isNaN(t) ? dts : t;
-            startVideo(ts);
-            vUntil.v = ts;
-            const dur = tsSeconds(pk.duration ?? 0, 0, vtb[0], vtb[1]) || 0;
-            const meta = copyFirst ? { decoderConfig: { codec: avcCodecString(v.par.extradata)!, description: v.par.extradata, codedWidth: v.par.width, codedHeight: v.par.height } } : undefined;
-            copyFirst = false;
-            await vCopy.add(new mb.EncodedPacket(pk.data, key ? "key" : "delta", ts - vBase, dur), meta);
-          }
-        } else if (wc) {
-          for (const pk of vp) {
-            const t = T(pk.pts, pk.ptshi, vtb);
-            const key = !!(pk.flags & 1);
-            if (!firstKeySeen && !key) continue;
-            wc.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: Math.round((Number.isNaN(t) ? 0 : t) * 1e6), data: pk.data }));
-          }
-          while (wc.decodeQueueSize > 8) await new Promise((r) => setTimeout(r, 1));
-          for (const f of wcFrames.splice(0)) await encodeFrame(f);
-        } else if (sw) {
-          const frames = await sw.lib.ff_decode_multi(sw.c, sw.pkt, sw.frame, vp, { ignoreErrors: true });
-          if (batches++ < 3) host.trace(`video batch: ${vp.length} packets -> ${frames.length} frames${frames[0] ? ` (fmt ${frames[0].format} ${frames[0].width}x${frames[0].height})` : ""}`);
-          for (const fr of frames) {
-            const f = swFrameToVideoFrame(fr);
-            if (f) await encodeFrame(f);
+        // video
+        const vp: any[] = (packets[v.index] ?? []) as any[];
+        if (vGen !== undefined && vp.length) {
+          if (vCopy) {
+            for (const pk of vp) {
+              const key = !!(pk.flags & 1);
+              if (!firstKeySeen && !key) continue;
+              firstKeySeen = true;
+              const t = T(pk.pts, pk.ptshi, vtb);
+              const dts = T(pk.dts, pk.dtshi, vtb);
+              const ts = Number.isNaN(t) ? dts : t;
+              startVideo(ts);
+              vUntil.v = ts;
+              const dur = tsSeconds(pk.duration ?? 0, 0, vtb[0], vtb[1]) || 0;
+              const meta = copyFirst ? { decoderConfig: { codec: avcCodecString(v.par.extradata)!, description: v.par.extradata, codedWidth: v.par.width, codedHeight: v.par.height } } : undefined;
+              copyFirst = false;
+              await vCopy.add(new mb.EncodedPacket(pk.data, key ? "key" : "delta", ts - vBase, dur), meta);
+            }
+          } else if (wc) {
+            for (const pk of vp) {
+              const t = T(pk.pts, pk.ptshi, vtb);
+              const key = !!(pk.flags & 1);
+              if (!firstKeySeen && !key) continue;
+              wc.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: Math.round((Number.isNaN(t) ? 0 : t) * 1e6), data: pk.data }));
+            }
+            while (wc.decodeQueueSize > 8) await new Promise((r) => setTimeout(r, 1));
+            for (const f of wcFrames.splice(0)) await encodeFrame(f);
+          } else if (sw) {
+            const frames = await sw.lib.ff_decode_multi(sw.c, sw.pkt, sw.frame, vp, { ignoreErrors: true });
+            if (batches++ < 3) host.trace(`video batch: ${vp.length} packets -> ${frames.length} frames${frames[0] ? ` (fmt ${frames[0].format} ${frames[0].width}x${frames[0].height})` : ""}`);
+            for (const fr of frames) {
+              const f = swFrameToVideoFrame(fr);
+              if (f) await encodeFrame(f);
+            }
           }
         }
-      }
-      // audio (selected track only)
-      if (ad && aStream) {
-        const ap: any[] = (packets[aStream.index] ?? []) as any[];
-        if (ap.length) {
-          const frames = await this.audioDec!.ff_decode_multi(ad.c, ad.pkt, ad.frame, ap, { ignoreErrors: true });
-          if (abatches++ < 2) host.trace(`audio batch: ${ap.length} packets -> ${frames.length} frames${frames[0] ? ` (fmt ${frames[0].format}, ${Array.isArray(frames[0].data) ? "planar" : "packed"}, ${frames[0].sample_rate} Hz)` : ""}`);
-          await audioFramesToSamples(frames);
+        // audio (selected track only)
+        if (ad && aStream) {
+          const ap: any[] = (packets[aStream.index] ?? []) as any[];
+          if (ap.length) {
+            const frames = await this.audioDec!.ff_decode_multi(ad.c, ad.pkt, ad.frame, ap, { ignoreErrors: true });
+            if (abatches++ < 2) host.trace(`audio batch: ${ap.length} packets -> ${frames.length} frames${frames[0] ? ` (fmt ${frames[0].format}, ${Array.isArray(frames[0].data) ? "planar" : "packed"}, ${frames[0].sample_rate} Hz)` : ""}`);
+            await audioFramesToSamples(frames);
+          }
         }
-      }
-      // subtitles: forward everything (cheap), main keeps what the viewer picks
-      for (const [si, track] of subIndex) {
-        const sp: any[] = (packets[si] ?? []) as any[];
-        const s = this.streams.find((x) => x.index === si)!;
-        for (const pk of sp) {
-          const start = T(pk.pts, pk.ptshi, s.tb);
-          const dur = tsSeconds(pk.duration ?? 0, 0, s.tb[0], s.tb[1]) || 0;
-          if (Number.isNaN(start)) continue;
-          const bytes = (pk.data as Uint8Array).slice();
-          host.post({ t: "sub", track, start, end: start + dur, data: bytes.buffer, ...(isText(s.codec) ? { text: new TextDecoder().decode(bytes) } : {}) }, [bytes.buffer]);
+        // subtitles: forward everything (cheap), main keeps what the viewer picks
+        for (const [si, track] of subIndex) {
+          const sp: any[] = (packets[si] ?? []) as any[];
+          const s = this.streams.find((x) => x.index === si)!;
+          for (const pk of sp) {
+            const start = T(pk.pts, pk.ptshi, s.tb);
+            const dur = tsSeconds(pk.duration ?? 0, 0, s.tb[0], s.tb[1]) || 0;
+            if (Number.isNaN(start)) continue;
+            const bytes = (pk.data as Uint8Array).slice();
+            host.post({ t: "sub", track, start, end: start + dur, data: bytes.buffer, ...(isText(s.codec) ? { text: new TextDecoder().decode(bytes) } : {}) }, [bytes.buffer]);
+          }
         }
+        busyMs += performance.now() - busyFrom;
+        report();
       }
-    }
-    if (!live()) {
+      if (!live()) {
+        tone?.p.destroy();
+        tonedDestroyed = true;
+        wc?.close();
+        if (sw) await sw.lib.ff_free_decoder(sw.c, sw.pkt, sw.frame);
+        if (ad) await this.audioDec!.ff_free_decoder(ad.c, ad.pkt, ad.frame);
+        await vOut?.cancel().catch(() => undefined);
+        await aOut?.cancel().catch(() => undefined);
+        return;
+      }
+      // end of file: drain decoders, finish outputs
+      if (wc) {
+        await wc.flush().catch(() => undefined);
+        for (const f of wcFrames.splice(0)) await encodeFrame(f);
+        wc.close();
+      }
+      if (sw) {
+        const frames = await sw.lib.ff_decode_multi(sw.c, sw.pkt, sw.frame, [], { fin: true, ignoreErrors: true });
+        for (const fr of frames) {
+          const f = swFrameToVideoFrame(fr);
+          if (f) await encodeFrame(f);
+        }
+        await sw.lib.ff_free_decoder(sw.c, sw.pkt, sw.frame);
+      }
+      if (ad) {
+        await audioFramesToSamples(await this.audioDec!.ff_decode_multi(ad.c, ad.pkt, ad.frame, [], { fin: true, ignoreErrors: true }));
+        await this.audioDec!.ff_free_decoder(ad.c, ad.pkt, ad.frame);
+      }
       tone?.p.destroy();
-      wc?.close();
-      if (sw) await sw.lib.ff_free_decoder(sw.c, sw.pkt, sw.frame);
-      if (ad) await this.audioDec!.ff_free_decoder(ad.c, ad.pkt, ad.frame);
-      await vOut?.cancel().catch(() => undefined);
-      await aOut?.cancel().catch(() => undefined);
-      return;
-    }
-    // end of file: drain decoders, finish outputs
-    if (wc) {
-      await wc.flush().catch(() => undefined);
-      for (const f of wcFrames.splice(0)) await encodeFrame(f);
-      wc.close();
-    }
-    if (sw) {
-      const frames = await sw.lib.ff_decode_multi(sw.c, sw.pkt, sw.frame, [], { fin: true, ignoreErrors: true });
-      for (const fr of frames) {
-        const f = swFrameToVideoFrame(fr);
-        if (f) await encodeFrame(f);
+      tonedDestroyed = true;
+      // Never finalise an empty track: an MP4 header without samples makes the MediaSource fail for good.
+      if (vGen !== undefined && Number.isNaN(vBase)) throw new Error(`decode: no video decoded (${v.codec}) from ${p.at.toFixed(1)} s`);
+      if (vOut && vGen !== undefined) {
+        await vOut.finalize();
+        host.post({ t: "done", lane: "video", gen: vGen });
       }
-      await sw.lib.ff_free_decoder(sw.c, sw.pkt, sw.frame);
-    }
-    if (ad) {
-      await audioFramesToSamples(await this.audioDec!.ff_decode_multi(ad.c, ad.pkt, ad.frame, [], { fin: true, ignoreErrors: true }));
-      await this.audioDec!.ff_free_decoder(ad.c, ad.pkt, ad.frame);
-    }
-    tone?.p.destroy();
-    // Never finalise an empty track: an MP4 header without samples makes the MediaSource fail for good.
-    if (vGen !== undefined && Number.isNaN(vBase)) throw new Error(`decode: no video decoded (${v.codec}) from ${p.at.toFixed(1)} s`);
-    if (vOut && vGen !== undefined) {
-      await vOut.finalize();
-      host.post({ t: "done", lane: "video", gen: vGen });
-    }
-    if (aOut && aGen !== undefined) {
-      await aOut.finalize();
-      host.post({ t: "done", lane: "audio", gen: aGen });
+      if (aOut && aGen !== undefined) {
+        await aOut.finalize();
+        host.post({ t: "done", lane: "audio", gen: aGen });
+      }
+    } finally {
+      (mix as unknown as { dispose(): void } | null)?.dispose(); // assigned inside a closure: TS narrows it to null
+      if (wc && wc.state !== "closed") wc.close();
+      for (const f of wcFrames.splice(0)) f.close();
+      if (!tonedDestroyed) tone?.p.destroy();
     }
   }
 
