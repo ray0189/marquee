@@ -39,18 +39,31 @@
 			header_up X-Real-IP {client_ip}
 		}
 	}
+	# Go's MIME table knows .wasm (application/wasm, needed for streaming compilation) but not these two; without
+	# an explicit type Caddy would sniff them.
+	@woff2 path *.woff2
+	header @woff2 >Content-Type font/woff2
+	@manifest path *.webmanifest
+	header @manifest >Content-Type application/manifest+json
 	# Vite emits content-hashed names under /assets (JS, CSS, fonts, MME .wasm and codec builds): safe to cache
 	# forever at the browser and at Cloudflare. index.html and everything else revalidates.
+	# `precompressed`: the image ships .br/.gz copies made at build time (deploy/Dockerfile.web), so Caddy sends
+	# those instead of compressing ~20 MB of JS/wasm on the fly on a 1 vCPU server. Files without a copy (fonts,
+	# images) fall back to `encode` above as before.
 	handle /assets/* {
 		header Cache-Control "public, max-age=31536000, immutable"
 		root * /srv
-		file_server
+		file_server {
+			precompressed br gzip
+		}
 	}
 	handle {
 		root * /srv
 		header Cache-Control "no-cache"
 		try_files {path} /index.html
-		file_server
+		file_server {
+			precompressed br gzip
+		}
 	}
 }
 
