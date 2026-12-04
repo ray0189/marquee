@@ -1,0 +1,102 @@
+/**
+ * Read-only diagnostics for the player settings menu, and a sanitised text copy for bug reports.
+ *
+ * Today this reads the <video> element, the engine session's own stats and the MME SDK's diagnostics
+ * snapshot (`diagnostics.snapshot()`). REWIRE after the MME merge: take codec/decoder/throughput from the SDK's
+ * new diagnostics snapshot instead of `EngineSession.stats()` (docs/progress/player-ui.md).
+ */
+import type { EngineSession } from "@marquee/mme/types";
+
+export interface DiagRow {
+  label: string;
+  value: string;
+}
+
+export interface DiagInput {
+  video: HTMLVideoElement | null;
+  mode: string; // direct | remux | hls
+  engineLabel: string;
+  session: EngineSession | null;
+  hints: { codec: string; audio: string[]; resolution: number; hdr: string[]; container: string } | null;
+  file: { name: string; size: number } | null;
+  provider: string;
+  startMs: number | null;
+  recoveries: string[];
+  snapshot?: { rebuffers: number; rebufferMs: number; heapMB: number | null } | null;
+}
+
+const NA = "not available";
+const mb = (b: number) => `${(b / 1048576).toFixed(0)} MB`;
+
+export function bufferedAhead(v: HTMLVideoElement): number {
+  for (let i = 0; i < v.buffered.length; i++) if (v.currentTime >= v.buffered.start(i) - 0.1 && v.currentTime <= v.buffered.end(i)) return v.buffered.end(i) - v.currentTime;
+  return 0;
+}
+
+export function frameCounts(v: HTMLVideoElement | null): { dropped: number; total: number } | null {
+  if (!v) return null;
+  const q = typeof v.getVideoPlaybackQuality === "function" ? v.getVideoPlaybackQuality() : null;
+  if (q) return { dropped: q.droppedVideoFrames, total: q.totalVideoFrames };
+  const w = v as HTMLVideoElement & { webkitDroppedFrameCount?: number; webkitDecodedFrameCount?: number };
+  return typeof w.webkitDecodedFrameCount === "number" ? { dropped: w.webkitDroppedFrameCount ?? 0, total: w.webkitDecodedFrameCount } : null;
+}
+
+/** JS heap where the browser exposes it (Chromium), else the cross-origin-isolated API, else not available. */
+export async function memoryUsage(): Promise<string> {
+  const pm = (performance as Performance & { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
+  if (pm?.usedJSHeapSize) return `${mb(pm.usedJSHeapSize)} JS heap (limit ${mb(pm.jsHeapSizeLimit)})`;
+  const m = (performance as Performance & { measureUserAgentSpecificMemory?: () => Promise<{ bytes: number }> }).measureUserAgentSpecificMemory;
+  if (typeof m === "function" && (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated) {
+    try {
+      return `${mb((await m.call(performance)).bytes)} page memory`;
+    } catch {
+      /* not allowed here */
+    }
+  }
+  return NA;
+}
+
+export function collect(i: DiagInput): DiagRow[] {
+  const v = i.video;
+  const st = i.session?.stats?.() ?? null;
+  const rows: DiagRow[] = [];
+  const add = (label: string, value: string | null | undefined) => rows.push({ label, value: value || NA });
+
+  add("Playback path", `${i.mode || "—"} · ${i.engineLabel || "—"}`);
+  add("Provider", i.provider);
+  const vcodec = i.session?.videoCodecString || st?.codec?.family || i.hints?.codec || "";
+  const acur = i.session?.audios?.[i.session.audioIndex];
+  const acodec = acur ? `${acur.codec}${acur.copy ? "" : ` → ${acur.out ?? "aac"}`}${acur.channels ? ` (${acur.channels} ch)` : ""}` : (i.hints?.audio ?? []).join(", ");
+  add("Codecs", [vcodec && `video ${vcodec}`, acodec && `audio ${acodec}`, i.hints?.container && `in ${i.hints.container}`].filter(Boolean).join(" · "));
+  if (v && v.videoWidth) add("Picture", `${v.videoWidth}×${v.videoHeight}${i.hints?.hdr.length ? ` · ${i.hints.hdr.join("/")}` : ""}`);
+  const dur = v && isFinite(v.duration) ? v.duration : 0;
+  add("Bitrate", i.file && i.file.size > 0 && dur > 60 ? `${((i.file.size * 8) / dur / 1e6).toFixed(1)} Mbps average` : null);
+  const lanes = st?.lanes ?? [];
+  const rate = lanes.reduce((s, l) => s + (l.rateKBps || 0), 0);
+  const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
+  add("Network throughput", rate > 0 ? `${((rate * 8) / 1000).toFixed(1)} Mbps (engine)` : conn?.downlink ? `~${conn.downlink} Mbps (browser estimate)` : null);
+  add("Buffered ahead", v ? `${bufferedAhead(v).toFixed(0)} s` : null);
+  const f = frameCounts(v);
+  add("Dropped frames", f ? `${f.dropped} of ${f.total}${f.total ? ` (${((f.dropped / f.total) * 100).toFixed(1)}%)` : ""}` : null);
+  const dec = st?.transcode ? `${st.transcode.decoder} decode (${st.transcode.from})` : st?.decode ? `hardware: ${st.decode.hardware}${st.decode.smooth ? ", smooth" : ""}` : i.mode === "remux" || i.mode === "direct" || i.mode === "hls" ? "browser built-in" : null;
+  add("Decoder", dec);
+  if (i.startMs != null) add("Start-up", `${(i.startMs / 1000).toFixed(1)} s`);
+  if (i.snapshot) add("Rebuffers", `${i.snapshot.rebuffers} (${(i.snapshot.rebufferMs / 1000).toFixed(1)} s)`);
+  if (st) add("Engine recoveries", `${st.recoveries}${st.lastRecovery ? ` · last: ${st.lastRecovery}` : ""}`);
+  if (i.recoveries.length) add("Automatic fixes", i.recoveries.slice(-4).join(" → "));
+  return rows;
+}
+
+/** Remove anything that could carry a credential: URLs (signed links, tokens), long opaque strings, emails. */
+export function sanitise(text: string): string {
+  return text
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]+/gi, "[url]")
+    .replace(/\b(mq_t|token|sig|signature|key|auth|session|password|secret)=([^\s&]+)/gi, "$1=[redacted]")
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]")
+    .replace(/\b[A-Za-z0-9_-]{48,}\b/g, "[redacted]");
+}
+
+export function diagnosticsText(rows: DiagRow[], extra: Record<string, string> = {}): string {
+  const lines = [...rows.map((r) => `${r.label}: ${r.value}`), ...Object.entries(extra).map(([k, v]) => `${k}: ${v}`)];
+  return sanitise(lines.join("\n"));
+}
