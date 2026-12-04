@@ -1,16 +1,18 @@
-import { Activity, Copy, KeyRound, Link2, LogOut, RefreshCw, Rss, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Activity, Cloud, Copy, KeyRound, Link2, LogOut, RefreshCw, Rss, SlidersHorizontal, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ApiError, admin, adminSend, adminToken, post } from "../../api";
 import { Wordmark } from "../../components/Logo";
+import ProvidersTab from "./ProvidersTab";
 
-type Tab = "overview" | "links" | "sources" | "quality" | "keys";
+type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "providers";
 const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "links", label: "Invite links", icon: Link2 },
   { id: "sources", label: "Sources", icon: Rss },
   { id: "quality", label: "Quality", icon: SlidersHorizontal },
   { id: "keys", label: "Keys", icon: KeyRound },
+  { id: "providers", label: "Providers", icon: Cloud },
 ];
 
 interface Status {
@@ -706,6 +708,7 @@ export default function AdminApp() {
         {tab === "sources" && <Sources />}
         {tab === "quality" && <QualityTab />}
         {tab === "keys" && <Keys />}
+        {tab === "providers" && <ProvidersTab />}
       </main>
     </div>
   );

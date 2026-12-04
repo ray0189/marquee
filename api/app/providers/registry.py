@@ -50,7 +50,14 @@ def _build() -> dict[str, Provider]:
     return _instances
 
 
-ADAPTERS = [("torbox", "TorBox")]
+ADAPTERS = [
+    ("torbox", "TorBox"),
+    ("realdebrid", "RealDebrid"),
+    ("alldebrid", "AllDebrid"),
+    ("premiumize", "Premiumize"),
+    ("debridlink", "DebridLink"),
+    ("offcloud", "Offcloud"),
+]
 
 
 def all_providers() -> dict[str, Provider]:
