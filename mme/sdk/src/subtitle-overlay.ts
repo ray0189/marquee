@@ -103,7 +103,7 @@ export class SubtitleOverlay {
       this.kind = ASS.has(track.codec) ? "ass" : "text";
       this.ready = (async () => {
         const { default: JASSUB } = await import("jassub");
-        const header = this.kind === "ass" && track.header ? track.header : DEFAULT_HEADER;
+        const header = track.header ?? DEFAULT_HEADER; // ASS: the file's styles; text: the default (or a styled copy)
         this.jassub = new JASSUB({ video: this.video, subContent: header, fonts: this.opts.fonts ?? [], timeOffset: this.timeOffset });
         await this.jassub.ready;
       })();
