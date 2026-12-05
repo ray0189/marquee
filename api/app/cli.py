@@ -1,8 +1,10 @@
 """Owner CLI:  docker compose exec api python -m app.cli create-link "Sami"
-                                                      list-links | revoke <id> | reset-admin-password | set-admin-password"""
+                                                      list-links | revoke <id> | reset-admin-password | set-admin-password
+                                                      mode | reactivate --i-understand"""
 
 import asyncio
 import getpass
+import json
 import sys
 from datetime import datetime, timezone
 
@@ -61,6 +63,26 @@ async def main(argv: list[str]) -> int:
                 return 1
             await store.put("admin_password", hash_password(password))
             print("Admin password updated. Log in with your new password.")
+        elif cmd == "mode":
+            from . import maintenance
+
+            print(json.dumps(await maintenance.get_mode(fresh=True)))
+        elif cmd == "reactivate":
+            # Local recovery after a migration handover (or a stuck standby/frozen mode). Deliberately CLI-only.
+            from . import audit, maintenance
+
+            m = await maintenance.get_mode(fresh=True)
+            if m.get("mode") == "normal":
+                print("This server is already active.")
+                return 0
+            if "--i-understand" not in argv:
+                print(f"This server is {m['mode']} ({m.get('reason', '')}). Reactivating it while another server serves the\n"
+                      "same users makes two writable copies: changes on one are lost. Stop the other server first\n"
+                      "(docker compose stop on it), then run:  python -m app.cli reactivate --i-understand")
+                return 1
+            await maintenance.set_mode("normal", f"reactivated from the command line (was {m['mode']})", m.get("migration_id", ""), actor="cli")
+            await audit.record("server_reactivated", actor="cli", detail=json.dumps(m)[:500])
+            print("Reactivated. Viewers can use this server again; background jobs resume within a minute.")
         else:
             print(__doc__)
             return 2

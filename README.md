@@ -210,3 +210,14 @@ Layout:
 ## License
 
 [MIT](LICENSE). Use it, change it, share it.
+
+
+## Encrypted backups, restore and migration
+
+**Admin → Backup & Restore** makes encrypted, password-protected backups (one click, or on a schedule run by the
+worker) to this server, a mounted NAS folder or S3-compatible storage (Cloudflare R2, Backblaze B2, AWS S3), and
+restores them safely: a restore is staged in the panel and applied while Marquee restarts, after an automatic
+safety backup. **Admin → Migration** moves an installation to another server (NAS ↔ VPS, VPS ↔ VPS) with a
+pairing code, an encrypted transfer, verification and a handover that deactivates the old server.
+See [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md) and [docs/MIGRATION.md](docs/MIGRATION.md).
+The nightly `backup` container above keeps working unchanged.

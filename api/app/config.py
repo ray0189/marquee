@@ -4,7 +4,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-_SECRET_FILE = "/data/session_secret"
+_SECRET_FILE = os.path.join(os.environ.get("MARQUEE_DATA_DIR", "/data"), "session_secret")
 
 
 class Config(BaseSettings):

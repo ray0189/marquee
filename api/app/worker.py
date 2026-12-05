@@ -61,6 +61,9 @@ async def heartbeat_loop() -> None:
 
 async def library_loop() -> None:
     while True:
+        if await _paused():
+            await asyncio.sleep(30)
+            continue
         interval = (await _runtime()).library_sync_minutes * 60
         t0, started, err = time.monotonic(), time.time(), None
         try:
@@ -107,6 +110,9 @@ async def ingest() -> None:
 
 async def ingest_loop() -> None:
     while True:
+        if await _paused():
+            await asyncio.sleep(30)
+            continue
         every = (await _runtime()).search_ingest_hours * 3600
         t0, started, err, ran = time.monotonic(), time.time(), None, False
         try:
@@ -132,12 +138,51 @@ async def ingest_loop() -> None:
 _concurrency = advanced.Runtime().worker_concurrency
 
 
+async def backup_loop() -> None:
+    """Scheduled encrypted backups (Admin -> Backup & Restore). Checks once a minute whether one is due."""
+    from . import backup_service
+
+    while True:
+        if await _paused():
+            await asyncio.sleep(30)
+            continue
+        try:
+            run = await backup_service.scheduled_tick()
+            if run:
+                log.info("scheduled backup: %s %s", run["status"], run["filename"])
+        except Exception:  # noqa: BLE001
+            log.exception("scheduled backup check failed")
+        await asyncio.sleep(60)
+
+
+async def _paused() -> bool:
+    """Frozen, standby or deactivated (migration): background jobs stop writing. Checked before every run."""
+    from . import maintenance
+
+    try:
+        return await maintenance.worker_paused()
+    except Exception:  # noqa: BLE001  (database briefly away: the jobs below fail and retry on their own)
+        return False
+
+
+async def migration_loop() -> None:
+    """Drives the source side of a migration (transfer, handover, acknowledgements). Runs in every mode."""
+    from . import migration
+
+    while True:
+        try:
+            await migration.tick_all()
+        except Exception:  # noqa: BLE001
+            log.exception("migration step failed")
+        await asyncio.sleep(5)
+
+
 async def main() -> None:
     global _concurrency
     await init_db()
     _concurrency = (await _runtime()).worker_concurrency  # read once at start (listed in advanced.RESTART_REQUIRED)
     log.info("worker started: ingest concurrency %d", _concurrency)
-    await asyncio.gather(library_loop(), ingest_loop(), heartbeat_loop())
+    await asyncio.gather(library_loop(), ingest_loop(), heartbeat_loop(), backup_loop(), migration_loop())
 
 
 if __name__ == "__main__":

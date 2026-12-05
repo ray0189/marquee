@@ -6,8 +6,16 @@ from sqlalchemy.orm import DeclarativeBase
 
 from .config import cfg
 
+import os
+
+# The application name lets the offline restore helper see whether any other Marquee process is still connected
+# (it refuses to replace data under a running API or worker). MARQUEE_DB_APPNAME is set by that helper itself.
+_connect_args = (
+    {"server_settings": {"application_name": os.environ.get("MARQUEE_DB_APPNAME", "marquee-app")}}
+    if cfg.database_url.startswith("postgresql+asyncpg") else {}
+)
 _pool = {"pool_size": cfg.db_pool_size, "max_overflow": cfg.db_max_overflow} if cfg.database_url.startswith("postgresql") else {}
-engine = create_async_engine(cfg.database_url, pool_pre_ping=True, **_pool)
+engine = create_async_engine(cfg.database_url, pool_pre_ping=True, connect_args=_connect_args, **_pool)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
@@ -16,7 +24,7 @@ class Base(DeclarativeBase):
 
 
 async def init_db() -> None:
-    from . import models  # noqa: F401  (register tables)
+    from . import models, ops_models  # noqa: F401  (register tables)
 
     async with engine.begin() as conn:
         if conn.dialect.name == "postgresql":

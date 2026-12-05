@@ -1,15 +1,17 @@
-import { Activity, Cloud, Copy, Gauge as GaugeIcon, KeyRound, Link2, LogOut, RefreshCw, Server, Rss, Settings2, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Activity, ArrowRightLeft, Cloud, Copy, DatabaseBackup, Gauge as GaugeIcon, KeyRound, Link2, LogOut, RefreshCw, Server, Rss, Settings2, SlidersHorizontal, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ApiError, admin, adminSend, adminToken, post } from "../../api";
 import { Wordmark } from "../../components/Logo";
 import AdvancedTab from "./AdvancedTab";
+import BackupTab from "./BackupTab";
 import CloudflareTab from "./CloudflareTab";
+import MigrationTab from "./MigrationTab";
 import MonitorTab from "./MonitorTab";
 import ProvidersTab from "./ProvidersTab";
 import { usePoll } from "./usePoll";
 
-type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "advanced" | "monitor" | "cloudflare" | "providers";
+type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "advanced" | "monitor" | "cloudflare" | "providers" | "backup" | "migration";
 const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "links", label: "Invite links", icon: Link2 },
@@ -20,6 +22,8 @@ const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "advanced", label: "Advanced", icon: Settings2 },
   { id: "monitor", label: "Monitor", icon: GaugeIcon },
   { id: "cloudflare", label: "Cloudflare", icon: Cloud },
+  { id: "backup", label: "Backup & Restore", icon: DatabaseBackup },
+  { id: "migration", label: "Migration", icon: ArrowRightLeft },
 ];
 
 interface Status {

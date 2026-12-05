@@ -80,6 +80,15 @@ Viewer and admin mutations are JSON `POST/PUT/DELETE` requests. The session cook
 cross-site subresource or form POSTs) and admin calls require the `X-Admin-Token` header, which a cross-site form
 cannot set. No separate CSRF token is needed for this design; do not add form-encoded mutation endpoints.
 
+## Backups and migration
+
+Backups are AES-256-GCM encrypted with a scrypt-derived key (docs/BACKUP-RESTORE.md); backup passwords and S3
+secrets are stored encrypted and never returned to the browser. Restores are applied only while the app is stopped.
+`/api/admin/migration/peer/*` is the one admin-host path that does not take the admin password: it is authenticated
+by a key agreed with a one-time pairing code (HMAC, timestamps, single-use nonces) and only accepts the narrow
+transfer/handover calls described in docs/MIGRATION.md. It is never served on the watch host. No endpoint runs
+commands or reaches Docker.
+
 ## Reporting
 
 Open a private security advisory on the GitHub repository rather than a public issue.
