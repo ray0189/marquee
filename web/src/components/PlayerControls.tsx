@@ -2,7 +2,7 @@ import { Captions, useCaptionOptions, useMediaRemote, useMediaState, type MediaP
 import "@vidstack/react/player/styles/default/captions.css";
 import { Airplay, ArrowLeft, AudioLines, Cast, Info, Expand, Gauge, Loader2, Maximize, Minimize, Pause, PictureInPicture2, Play, RotateCcw, RotateCw, Settings, Shrink, Subtitles, Volume1, Volume2, VolumeX } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { canBoost, setBoost as applyBoost } from "../lib/boost";
+import { boostOn, canBoost, setBoost as applyBoost } from "../lib/boost";
 import { castTime, castToggle, startCast, stopCast, useCast, type CastMedia } from "../lib/cast";
 import type { DiagRow } from "../lib/playback/diagnostics";
 import { menuSection, usePrefs } from "../lib/playback/prefs";
@@ -100,6 +100,17 @@ export function PlayerControls(p: Props) {
     }
     if (muted && v > 0) remote.unmute();
   };
+  // A new source can bring a new <video>: the boost lives on the old one, so the slider said 200% while the sound
+  // was back to 100%. Carry the boost over (the page already had a gesture), or show 100% if it can't be.
+  const src = useMediaState("currentSrc", p.player);
+  useEffect(() => {
+    if (gainBoost <= 1) return;
+    const video = videoEl();
+    if (!video || boostOn(video)) return;
+    const active = (navigator as Navigator & { userActivation?: { hasBeenActive: boolean } }).userActivation?.hasBeenActive ?? true;
+    if (!(active && applyBoost(video, gainBoost))) setGainBoost(1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src]);
   const canAirPlay = useMediaState("canAirPlay", p.player);
   const cast = useCast();
   const casting = cast.state === "connected" || cast.state === "connecting";

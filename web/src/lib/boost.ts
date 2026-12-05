@@ -24,7 +24,16 @@ export function canBoost(video: HTMLMediaElement | null | undefined): boolean {
   }
 }
 
-/** Set the boost factor (1 = off, up to 2 = 200%). Call from a user gesture the first time (autoplay rules). */
+/** Most the boost adds at the top of the slider (200%): +12 dB, four times the amplitude. */
+const MAX_DB = 12;
+
+/**
+ * Set the boost (1 = off, up to 2 = top of the slider). Call from a user gesture the first time (autoplay rules).
+ *
+ * The slider's 100–200% is spread over 0 to +12 dB (measured: +6 dB at 150%, +12 dB at 200% for anything below the
+ * peaks). Before it was at most +6 dB into a limiter at -3 dB (12:1), which squashed most of it back off. Only the
+ * loudest peaks are held now, by a brick-wall limiter just below full scale.
+ */
 export function setBoost(video: HTMLMediaElement, factor: number): boolean {
   let g = graphs.get(video);
   if (!g) {
@@ -32,13 +41,13 @@ export function setBoost(video: HTMLMediaElement, factor: number): boolean {
     const ctx = new AudioContext();
     const source = ctx.createMediaElementSource(video);
     const gain = ctx.createGain();
-    // A limiter, so boosted peaks are squashed instead of clipping into distortion.
+    // Peaks squashed just below full scale instead of clipping into distortion.
     const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -3;
-    limiter.knee.value = 6;
-    limiter.ratio.value = 12;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.25;
+    limiter.threshold.value = -1.5;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.001;
+    limiter.release.value = 0.1;
     source.connect(gain).connect(limiter).connect(ctx.destination);
     g = { ctx, gain };
     graphs.set(video, g);
@@ -51,7 +60,8 @@ export function setBoost(video: HTMLMediaElement, factor: number): boolean {
     for (const ev of ["play", "playing", "seeked", "waiting"]) video.addEventListener(ev, wake);
   }
   if (g.ctx.state === "suspended") void g.ctx.resume();
-  g.gain.gain.setTargetAtTime(Math.max(1, Math.min(2, factor)), g.ctx.currentTime, 0.02);
+  const amount = Math.max(0, Math.min(1, factor - 1)); // 0 … 1 across the slider's boost half
+  g.gain.gain.setTargetAtTime(10 ** ((MAX_DB * amount) / 20), g.ctx.currentTime, 0.02);
   return true;
 }
 

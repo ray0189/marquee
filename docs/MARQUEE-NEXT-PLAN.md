@@ -238,6 +238,14 @@ Verified:
 - Fixed: the stream could stop a frame short of the end with no "ended" (endOfStream() skipped while the other
   buffer was busy, never retried). Now retried every tick; locally plays to 420.03/420.03 s and fires "ended".
 
+- Volume boost: 100–200% now spans 0 to +12 dB (was at most +6 dB into a limiter at -3 dB that squashed most of it
+  back off on film mixes); only a brick-wall limiter just below full scale remains. Offline render: +6 dB at 150%,
+  +12 dB at 200%, peaks held at full scale. The boost is carried over when a new source brings a new <video>
+  (the slider said 200% while the sound was back at 100%).
+- Live 4K check (FraMeSToR DV remux, after deploying ffbe7b9): MME, 3840x2160, profile 7.6 → HDR10 layer, 2.9 s
+  start, every frame presented at 1/24 s steps, 0 dropped, 0 rebuffers. The link delivered ~1.1–1.6x the film's
+  bitrate, so the reserve builds slowly; not yet observed full on 4K.
+
 Not yet done / not verified:
 - Safari/iPadOS still untested on a device: the iOS 27 simulator's Safari would not open pages in this session.
   Real Dolby Vision output needs Apple hardware with a DV display; only unit-tested (record parsing, sample entry).
