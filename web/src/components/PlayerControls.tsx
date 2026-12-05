@@ -1,9 +1,13 @@
 import { Captions, useCaptionOptions, useMediaRemote, useMediaState, type MediaPlayerInstance } from "@vidstack/react";
 import "@vidstack/react/player/styles/default/captions.css";
-import { Airplay, ArrowLeft, AudioLines, Cast, Check, Info, Expand, Gauge, Loader2, Maximize, Minimize, Pause, PictureInPicture2, Play, RotateCcw, RotateCw, Shrink, Subtitles, Volume1, Volume2, VolumeX, X } from "lucide-react";
+import { Airplay, ArrowLeft, AudioLines, Cast, Info, Expand, Gauge, Loader2, Maximize, Minimize, Pause, PictureInPicture2, Play, RotateCcw, RotateCw, Settings, Shrink, Subtitles, Volume1, Volume2, VolumeX } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { canBoost, setBoost as applyBoost } from "../lib/boost";
 import { castTime, castToggle, startCast, stopCast, useCast, type CastMedia } from "../lib/cast";
+import type { DiagRow } from "../lib/playback/diagnostics";
+import { menuSection, usePrefs } from "../lib/playback/prefs";
+import type { DevicePrefs } from "../lib/playback/contracts";
+import { PlayerSettings, type Page, type SourcesApi } from "./PlayerSettings";
 
 /** Nuvio-style overlay: big centre transport, ±10 s arc buttons, tap-to-seek bar, side panels,
  *  hold for 2×, double-tap sides to skip, auto-hide, and a pause screen with the title. */
@@ -29,15 +33,33 @@ interface Props {
   actions?: ReactNode; // top-right buttons, e.g. Sources
   subShift?: number; // subtitle timing offset in seconds
   onSubShift?: (s: number) => void;
-  onSubPick?: (label: string | null) => void;
+  onSubPick?: (label: string | null, lang: string | null) => void;
   onScrubAt?: (seconds: number) => void; // while dragging, before the seek happens (transcode warm-up)
   cast?: Omit<CastMedia, "time"> | null; // what a TV can fetch itself (never the in-browser remux)
   onBack: () => void;
+  sources?: SourcesApi; // manual source choice, inside the settings menu
+  currentRes?: number | null;
+  onApplyQuality?: () => void;
+  onRestart?: () => void;
+  engineNow?: string;
+  diagnostics?: () => DiagRow[];
 }
 
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const HIDE_MS = 3200;
-type Panel = "audio" | "subs" | "speed" | "info" | null;
+type Panel = Page | null;
+const PAGES = new Set(["root", "source", "quality", "audio", "language", "subs", "substyle", "speed", "engine"]);
+
+/** Subtitle look from the viewer's preferences (Vidstack caption CSS variables). */
+function captionStyle(st: DevicePrefs["subStyle"]): Record<string, string> {
+  const size = { small: "0.8", medium: "1", large: "1.3", xlarge: "1.6" }[st.size];
+  const colour = { white: "#ffffff", yellow: "#ffe14d", cyan: "#7fe8ff" }[st.colour];
+  return {
+    "--media-user-font-size": size,
+    "--media-user-text-color": colour,
+    "--media-user-text-bg": st.background === "box" ? "rgba(0,0,0,0.75)" : "transparent",
+    "--media-user-text-shadow": st.background === "none" ? "none" : "0 0 4px #000, 0 0 2px #000, 1px 1px 2px #000",
+  };
+}
 
 const clock = (s: number) => {
   if (!isFinite(s) || s < 0) s = 0;
@@ -100,9 +122,22 @@ export function PlayerControls(p: Props) {
     remote.play();
   };
   const captions = useCaptionOptions();
+  const prefs = usePrefs();
 
   const [shown, setShown] = useState(true);
   const [panel, setPanel] = useState<Panel>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  // The sheet keeps its last page while it slides out; `menuOpen` is what shows it.
+  const openMenu = (page: Page) => {
+    if (menuOpen && panel === page) return setMenuOpen(false);
+    setPanel(page);
+    setMenuOpen(true);
+  };
+  const closeMenu = () => setMenuOpen(false);
+  const openCog = () => {
+    const last = menuSection.get();
+    openMenu(last && (PAGES.has(last) || last.startsWith("adv:")) && (last !== "source" || p.sources) ? (last as Page) : "root");
+  };
   const [fill, setFill] = useState(false);
   const [scrub, setScrub] = useState<number | null>(null);
   const [skip, setSkip] = useState<{ dir: -1 | 1; n: number } | null>(null);
@@ -123,7 +158,7 @@ export function PlayerControls(p: Props) {
   useEffect(() => () => [hideT, skipT, holdT].forEach((r) => window.clearTimeout(r.current)), []);
 
   // Stay visible while paused or a panel is open; otherwise fade out after a moment of no input.
-  const visible = shown || paused || panel !== null || scrub !== null || !started;
+  const visible = shown || paused || menuOpen || scrub !== null || !started;
   useEffect(() => {
     if (!paused) return setPausedLong(false);
     const t = window.setTimeout(() => setPausedLong(true), 5000);
@@ -156,7 +191,7 @@ export function PlayerControls(p: Props) {
       setBoost(false);
       return;
     }
-    if (panel) return setPanel(null);
+    if (menuOpen) return closeMenu();
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const x = (e.clientX - rect.left) / rect.width;
     const now = Date.now();
@@ -214,13 +249,22 @@ export function PlayerControls(p: Props) {
       className={`absolute inset-0 select-none ${fill ? "[&_video]:object-cover" : ""} ${visible ? "" : "cursor-none"}`}
       onPointerMove={(e) => e.pointerType === "mouse" && poke()}
     >
-      <Captions className="vds-captions pointer-events-none absolute inset-0 transition-[bottom] duration-300" style={{ bottom: visible ? "4.5rem" : "0.5rem" }} />
+      <Captions
+        className="vds-captions pointer-events-none absolute inset-0 transition-[bottom] duration-300"
+        style={{
+          ...captionStyle(prefs.subStyle),
+          ["--media-cue-font-size" as string]: "clamp(15px, 2.4vw, 34px)",
+          ...(prefs.subStyle.position === "top"
+            ? { top: "clamp(64px, 9vw, 92px)", bottom: "auto", height: "30%" }
+            : { bottom: prefs.subStyle.position === "raised" ? (visible ? "9rem" : "6rem") : visible ? "4.5rem" : "0.5rem" }),
+        }}
+      />
 
       {/* gesture surface */}
       <div className="absolute inset-0" onPointerDown={onDown} onPointerUp={onUp} onPointerCancel={() => window.clearTimeout(holdT.current)} />
 
       {/* pause screen */}
-      {pausedLong && !panel && (
+      {pausedLong && !menuOpen && (
         <div className="pointer-events-none absolute inset-0 flex items-end bg-gradient-to-r from-black/85 via-black/40 to-transparent px-[6%] pb-[clamp(110px,16vh,170px)] animate-fade">
           <div className="max-w-[55%]">
             <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-bone-mute">You're watching</p>
@@ -253,7 +297,7 @@ export function PlayerControls(p: Props) {
           </Btn>
         )}
         {p.info && (
-          <Btn label="Playback info" active={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")}>
+          <Btn label="Playback info" active={menuOpen && panel === "info"} onClick={() => openMenu("info")}>
             <Info size={19} />
           </Btn>
         )}
@@ -368,17 +412,20 @@ export function PlayerControls(p: Props) {
             )}
           </div>
           <div className="flex-1" />
-          <Btn label="Audio" active={panel === "audio"} onClick={() => setPanel(panel === "audio" ? null : "audio")}>
+          <Btn label="Audio" active={menuOpen && panel === "audio"} onClick={() => openMenu("audio")}>
             <AudioLines size={18} />
           </Btn>
           {captions.length > 1 && (
-            <Btn label="Subtitles" active={panel === "subs" || subsOn} onClick={() => setPanel(panel === "subs" ? null : "subs")}>
+            <Btn label="Subtitles" active={(menuOpen && panel === "subs") || subsOn} onClick={() => openMenu("subs")}>
               <Subtitles size={18} />
             </Btn>
           )}
-          <Btn label="Speed" active={panel === "speed" || rate !== 1} onClick={() => setPanel(panel === "speed" ? null : "speed")}>
+          <Btn label="Speed" active={(menuOpen && panel === "speed") || rate !== 1} onClick={() => openMenu("speed")}>
             <Gauge size={18} />
             {rate !== 1 && <span className="ml-0.5 text-[11px] font-semibold">{rate}×</span>}
+          </Btn>
+          <Btn label="Settings" active={menuOpen && panel !== "info"} onClick={openCog} haspopup expanded={menuOpen}>
+            <Settings size={18} className={`transition-transform duration-300 ${menuOpen ? "rotate-45" : ""}`} />
           </Btn>
           <Btn label={fill ? "Fit to screen" : "Fill screen"} onClick={() => setFill((f) => !f)}>
             {fill ? <Shrink size={18} /> : <Expand size={18} />}
@@ -394,90 +441,28 @@ export function PlayerControls(p: Props) {
         </div>
       </div>
 
-      {/* side panel */}
-      <div
-        className={`absolute inset-y-0 right-0 z-40 sheet flex w-[min(320px,80%)] flex-col bg-ink-950/90 backdrop-blur-xl transition-[transform,opacity] duration-500 ease-out-expo ${panel ? "translate-x-0 opacity-100" : "pointer-events-none translate-x-full opacity-0"}`}
-      >
-        <div className="flex items-center justify-between px-5 pb-2 pt-5">
-          <h4 className="text-sm font-semibold text-bone">{panel === "audio" ? "Audio" : panel === "subs" ? "Subtitles" : panel === "info" ? "Playback info" : "Playback speed"}</h4>
-          <button aria-label="Close" onClick={() => setPanel(null)} className="rounded-full p-1.5 text-bone-dim hover:bg-white/10 hover:text-bone">
-            <X size={16} />
-          </button>
-        </div>
-        <div className="flex-1 overflow-y-auto px-3 pb-4">
-          {panel === "audio" && p.audio.length <= 1 && (
-            <>
-              <Row selected onClick={() => undefined}>
-                {p.audio[0]?.label || "Original audio"}
-              </Row>
-              {p.onScanAudio ? (
-                <>
-                  <p className="px-3 pt-3 text-xs leading-relaxed text-bone-mute">
-                    Only one track is visible while this file plays directly. Check the file itself to list every track it
-                    has; it keeps your place.
-                  </p>
-                  <button
-                    onClick={() => (setPanel(null), p.onScanAudio!())}
-                    className="mx-3 mt-3 rounded-full bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-bone-dim"
-                  >
-                    Check the file for other tracks
-                  </button>
-                </>
-              ) : (
-                <p className="px-3 pt-3 text-xs leading-relaxed text-bone-mute">
-                  This file has one audio track. For other languages, pick a different source under Sources.
-                </p>
-              )}
-            </>
-          )}
-          {panel === "audio" &&
-            p.audio.length > 1 &&
-            p.audio.map((a) => (
-              <Row key={a.value} selected={a.selected} disabled={p.audioBusy} onClick={() => p.onAudio(a.value)}>
-                {a.label}
-              </Row>
-            ))}
-          {panel === "subs" && (
-            <>
-              {captions.map((c) => (
-                <Row key={c.value} selected={c.selected} onClick={() => (c.select(), p.onSubPick?.(c.value === "off" ? null : c.label))}>
-                  {c.label}
-                </Row>
-              ))}
-              {subsOn && p.onSubShift && (
-                <div className="mt-3 border-t border-white/10 px-3 pt-3">
-                  <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-bone-mute">Sync</div>
-                  <div className="flex items-center gap-2">
-                    <button className="btn-ghost !px-3 !py-1.5 text-xs" onClick={() => p.onSubShift!(Math.round(((p.subShift ?? 0) - 0.5) * 10) / 10)}>
-                      −0.5s
-                    </button>
-                    <span className="min-w-[4.5rem] text-center text-sm tabular-nums text-bone">
-                      {(p.subShift ?? 0) > 0 ? "+" : ""}
-                      {(p.subShift ?? 0).toFixed(1)}s
-                    </span>
-                    <button className="btn-ghost !px-3 !py-1.5 text-xs" onClick={() => p.onSubShift!(Math.round(((p.subShift ?? 0) + 0.5) * 10) / 10)}>
-                      +0.5s
-                    </button>
-                  </div>
-                  <p className="mt-2 text-[11px] leading-snug text-bone-mute">Subtitles too early? Press +. Too late? Press −. Or try another English track above.</p>
-                  {(p.subShift ?? 0) !== 0 && (
-                    <button className="mt-1 text-xs text-bone-dim underline underline-offset-4" onClick={() => p.onSubShift!(0)}>
-                      Reset
-                    </button>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-          {panel === "info" && <div className="space-y-3 px-3 text-xs leading-relaxed text-bone-dim">{p.info}</div>}
-          {panel === "speed" &&
-            SPEEDS.map((s) => (
-              <Row key={s} selected={rate === s} onClick={() => remote.changePlaybackRate(s)}>
-                {s === 1 ? "Normal" : `${s}×`}
-              </Row>
-            ))}
-        </div>
-      </div>
+      {/* unified settings menu (side panel; bottom sheet on narrow screens) */}
+      <PlayerSettings
+        open={menuOpen}
+        page={panel ?? "root"}
+        onPage={setPanel}
+        onClose={closeMenu}
+        player={p.player}
+        audio={p.audio}
+        audioBusy={p.audioBusy}
+        onAudio={p.onAudio}
+        onScanAudio={p.onScanAudio}
+        subShift={p.subShift ?? 0}
+        onSubShift={p.onSubShift}
+        onSubPick={p.onSubPick}
+        sources={p.sources}
+        currentRes={p.currentRes}
+        onApplyQuality={p.onApplyQuality}
+        onRestart={p.onRestart}
+        engineNow={p.engineNow}
+        info={p.info}
+        diagnostics={p.diagnostics}
+      />
     </div>
   );
 }
@@ -497,28 +482,17 @@ function SkipButton({ dir, active, onClick }: { dir: -1 | 1; active: number; onC
   );
 }
 
-function Btn({ label, active, onClick, children }: { label: string; active?: boolean; onClick: () => void; children: ReactNode }) {
+function Btn({ label, active, onClick, children, haspopup, expanded }: { label: string; active?: boolean; onClick: () => void; children: ReactNode; haspopup?: boolean; expanded?: boolean }) {
   return (
     <button
       aria-label={label}
+      aria-haspopup={haspopup ? "dialog" : undefined}
+      aria-expanded={haspopup ? expanded : undefined}
       title={label}
       onClick={onClick}
       className={`flex h-9 min-w-9 items-center justify-center rounded-full px-2 transition hover:bg-white/10 ${active ? "text-amber-glow" : "text-bone"}`}
     >
       {children}
-    </button>
-  );
-}
-
-function Row({ selected, disabled, onClick, children }: { selected: boolean; disabled?: boolean; onClick: () => void; children: ReactNode }) {
-  return (
-    <button
-      disabled={disabled}
-      onClick={onClick}
-      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition hover:bg-white/[0.06] disabled:opacity-50 ${selected ? "bg-white/[0.08] text-bone" : "text-bone-dim"}`}
-    >
-      <span className="line-clamp-2 break-words">{children}</span>
-      {selected && <Check size={15} className="shrink-0 text-amber-glow" />}
     </button>
   );
 }

@@ -9,6 +9,7 @@
  * the `mq_mme` flag key (see docs/progress/player-ui.md).
  */
 import { useSyncExternalStore } from "react";
+import { setMme } from "@marquee/mme/flags";
 import { SERVER_DEFAULTS, type DevicePrefs, type EngineChoice, type PlaybackDefaults } from "./contracts";
 
 export const PREFS_KEY = "mq_player_prefs";
@@ -218,12 +219,10 @@ export function usePrefs(): DevicePrefs {
  * REWIRE: replace with the SDK's typed preference setter once it exists.
  */
 export function applyEngine(choice: EngineChoice): void {
-  void import("@marquee/mme/flags").then(({ setMme }) => {
-    if (choice === "mme") setMme(true);
-    else if (choice === "legacy") setMme(false);
-    else if (defaults.default_engine !== "auto") setMme(defaults.default_engine === "mme");
-    else safeSet(ls(), LEGACY_MME, null);
-  });
+  if (choice === "mme") setMme(true);
+  else if (choice === "legacy") setMme(false);
+  else if (defaults.default_engine !== "auto") setMme(defaults.default_engine === "mme");
+  else safeSet(ls(), LEGACY_MME, null);
 }
 
 /** Last settings section opened (convenience only). */
