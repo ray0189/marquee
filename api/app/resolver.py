@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 
 from .adult import is_adult
 from .language import is_english
-from . import indexers as ix_mod, library, settings_store as store
+from . import advanced, indexers as ix_mod, library, settings_store as store, smart
 from .providers import registry
 from .providers.errors import ProviderError
 from .indexers import Candidate
@@ -145,6 +145,12 @@ async def _cache_across_providers(hashes: list[str]) -> tuple[dict[str, bool], d
 _PRE_Q = {"prefer_hdr": False, "browser_bias": 50}
 
 
+def _ready(items: list[dict], reason: str, t0: float) -> dict:
+    """The player may start now: `best` is the top source so far (the list may still improve)."""
+    return {"type": "ready", "reason": reason, "best": items[0]["hash"] if items else None,
+            "ms": int((time.monotonic() - t0) * 1000), "items": items[:10]}
+
+
 def _label(e: ProviderError) -> str:
     try:
         return registry.get(e.provider).label
@@ -183,38 +189,65 @@ async def resolve(meta: dict, season: int | None, episode: int | None, ip: str) 
         except Exception as e:  # noqa: BLE001
             return ix["name"], [], type(e).__name__, int((time.monotonic() - t0) * 1000)
 
-    tasks = [asyncio.create_task(run(ix)) for ix in indexers]
+    tasks = {asyncio.create_task(run(ix)): ix["name"] for ix in indexers}
     failed_all = True
     answered = False  # has any indexer returned results for this IMDb id?
+    # Progressive discovery: once a good-enough source is listed, wait at most good_enough_wait_s more before telling
+    # the player it can start ("ready"); later indexers still stream in. Nothing waits past discovery_timeout_s.
+    rt = (await advanced.get()).runtime
+    t0 = time.monotonic()
+    deadline = t0 + rt.discovery_timeout_s
+    good_at: float | None = None
+    ready_sent = False
+    items: list[dict] = []
+    pending = set(tasks)
+    skipped: list[str] = []
     try:
-        for fut in asyncio.as_completed(tasks):
-            name, res, err, ms = await fut
-            failed_all = failed_all and err is not None
-            answered = answered or bool(res)
-            for c in res:
-                if is_adult(f"{c.title} {c.filename}", title):  # never list adult releases
+        while pending:
+            now = time.monotonic()
+            until = deadline if good_at is None or ready_sent else min(deadline, good_at + rt.good_enough_wait_s)
+            if until - now <= 0:
+                if not ready_sent and good_at is not None:
+                    ready_sent = True
+                    yield _ready(items, "good_enough", t0)
                     continue
-                if c.hash in pool:
-                    pool[c.hash].merge(c)
-                else:
-                    pool[c.hash] = c
-            yield {"type": "indexer", "name": name, "count": len(res), "ms": ms, "error": err}
-            try:
-                await _mark_cached(pool)
-            except ProviderError as e:
-                yield {"type": "error", "code": e.code, "message": e.detail or f"{_label(e)} is unavailable"}
-                return
-            items, hidden = rank(pool, q, mt, answered, title)
-            yield {"type": "streams", "final": False, "items": items, "hidden": hidden}
+                break
+            done, pending = await asyncio.wait(pending, timeout=until - now, return_when=asyncio.FIRST_COMPLETED)
+            for fut in done:
+                name, res, err, ms = fut.result()
+                failed_all = failed_all and err is not None
+                answered = answered or bool(res)
+                for c in res:
+                    if is_adult(f"{c.title} {c.filename}", title):  # never list adult releases
+                        continue
+                    if c.hash in pool:
+                        pool[c.hash].merge(c)
+                    else:
+                        pool[c.hash] = c
+                yield {"type": "indexer", "name": name, "count": len(res), "ms": ms, "error": err}
+                try:
+                    await _mark_cached(pool)
+                except ProviderError as e:
+                    yield {"type": "error", "code": e.code, "message": e.detail or f"{_label(e)} is unavailable"}
+                    return
+                items, hidden = rank(pool, q, mt, answered, title)
+                yield {"type": "streams", "final": False, "items": items, "hidden": hidden}
+                if good_at is None and smart.good_enough(items, min(1080, max(720, q["min_resolution"]))):
+                    good_at = time.monotonic()
+        skipped = sorted(tasks[t] for t in pending)
     finally:
         for t in tasks:
             t.cancel()
 
     items, hidden = rank(pool, q, mt, answered, title)
+    if skipped:
+        yield {"type": "warning", "message": "Some indexers were too slow and were skipped", "skipped": skipped}
     if indexers and failed_all and not pool:
         yield {"type": "warning", "message": "All indexers failed to respond"}
     else:
-        await redis.setex(ck, 7200 if items else 120, json.dumps({"items": items, "hidden": hidden}))
+        await redis.setex(ck, (600 if skipped else 7200) if items else 120, json.dumps({"items": items, "hidden": hidden}))
+    if not ready_sent and items:
+        yield _ready(items, "timeout" if skipped else "complete", t0)
     yield {"type": "streams", "final": True, "items": items, "hidden": hidden}
     yield {"type": "done"}
 

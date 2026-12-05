@@ -168,6 +168,10 @@ async def status(p: Provider, check: bool = False) -> dict:
         try:
             out["account"] = await call(p, "health", flight=True, skip_if_open=False)
             out["ok"] = True
+            if isinstance(out["account"].get("quota_used"), (int, float)):
+                from ..rds import redis
+
+                await redis.setex(f"pv:quota:{p.name}", 6 * 3600, str(out["account"]["quota_used"]))
         except ProviderError as e:
             out["ok"], out["error"] = False, {"kind": e.kind, "code": e.code, "message": e.detail}
         out["checked_ms"] = int((time.monotonic() - t0) * 1000)

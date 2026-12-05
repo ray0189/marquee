@@ -57,6 +57,8 @@ async def _from_providers(info_hash: str, only: str | None) -> dict:
     ps = await registry.ordered()
     if only:
         ps = [p for p in ps if p.name == only]
+        if not ps:
+            raise _err(409, "PROVIDER_UNAVAILABLE", "That provider isn't available. Pick another source.")
     elif len(ps) > 1 and (skip := await _excluded(info_hash)):
         ps = [p for p in ps if p.name not in skip] or ps
     if not ps:
