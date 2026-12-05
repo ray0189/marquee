@@ -246,6 +246,14 @@ Verified:
   start, every frame presented at 1/24 s steps, 0 dropped, 0 rebuffers. The link delivered ~1.1–1.6x the film's
   bitrate, so the reserve builds slowly; not yet observed full on 4K.
 
+- Stutter after a seek to somewhere not buffered (and after a stall): the browser resumed on the first fragment, and
+  Matroska arrives a cluster (several seconds) at a time, so on a link only a little faster than the film playback
+  ran out at the end of the first cluster and stalled again and again, sound cutting in and out. Video fragments now
+  wait until 0.5–2 s past the playhead is ready (from the measured lane speed) before resuming; video always goes
+  through the in-memory queue for this (on devices without the reserve it is capped at the SourceBuffer budget).
+  Local, 1080p TrueHD, whole link capped at 24 Mbit/s (~1.35x the film), far seek then 40 s: before 3.2 s to resume
+  then 2 stalls (2.5 s); after 6.2 s to resume, 0 stalls, first frame unchanged (2.4 s).
+
 Not yet done / not verified:
 - Safari/iPadOS still untested on a device: the iOS 27 simulator's Safari would not open pages in this session.
   Real Dolby Vision output needs Apple hardware with a DV display; only unit-tested (record parsing, sample entry).

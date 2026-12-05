@@ -29,6 +29,8 @@ const OUT_CPS = { aac: "mp4a.40.2", flac: "flac" } as const;
 // video cap, and Chrome's own eviction then punched holes just ahead of the playhead).
 const BEHIND_BYTES = 15 * 1024 * 1024;
 const TICK_MS = 250;
+/** Most film held back before resuming after a seek or stall (armGate). */
+const GATE_MAX_S = 2;
 const STALL_MS = 12000;
 /** Seconds of buffer kept before a seek target (see resetBuffer). */
 const KEEP_BEHIND_S = 60;
@@ -69,6 +71,8 @@ class Lane {
   appending = 0;
   /** Runs once the reserve is empty (the end of a run that still had fragments in memory). */
   drained: (() => void) | null = null;
+  /** Film seconds that must be ready past the playhead before fragments go to the SourceBuffer (0 = none). */
+  gate = 0;
   until = 0; // absolute film time produced through
   done = false;
   /** Times this lane stopped before the end of the file and was resumed (see "done"). */
@@ -418,8 +422,8 @@ export class MmeSession implements EngineSession {
         l.queued += data.byteLength;
         l.until = m.until;
         l.lastChunkAt = performance.now();
-        if (this.reserveBytes && l.kind === "video") {
-          // Into the reserve; acknowledged now so the worker's in-flight window isn't held up by it.
+        if (l.kind === "video") {
+          // Through the reserve (and the start gate); acknowledged now so the worker's in-flight window isn't held up.
           l.held.push({ data, until: m.until, gen });
           this.post({ t: "ack", lane: l.kind, gen, bytes: data.byteLength });
           this.pump(l);
@@ -458,8 +462,10 @@ export class MmeSession implements EngineSession {
             }
           }
         }));
+        l.gate = 0; // nothing more is coming: release what there is
         if (l.held.length) l.drained = finish;
         else finish();
+        this.pump(l);
         break;
       }
       case "error":
@@ -477,15 +483,26 @@ export class MmeSession implements EngineSession {
     if (this.mse.readyState === "open") open();
     else this.mse.addEventListener("sourceopen", open, { once: true });
     video.addEventListener("seeking", this.onSeeking);
+    video.addEventListener("playing", this.onPlaying);
     video.addEventListener("timeupdate", this.onTime);
     video.addEventListener("waiting", this.onTick);
     this.tick = window.setInterval(this.onTick, TICK_MS);
   }
 
+  /** Playback has run since the last open or seek: a wait from now on is a stall (armGate), not the start. */
+  private resumed = false;
+  private onPlaying = () => {
+    if (this.video && this.video.readyState >= 3) this.resumed = true;
+  };
+
   private onSeeking = () => {
     const v = this.video;
     if (!v || !this.lanes.length) return;
-    if (this.buffered(v.currentTime) || this.arriving(v.currentTime)) return;
+    this.resumed = false;
+    if (this.buffered(v.currentTime)) return;
+    // Somewhere not buffered: resume only with a few seconds ready, not on the first fragment (see armGate).
+    this.armGate();
+    if (this.arriving(v.currentTime)) return;
     this.seekTo(v.currentTime);
   };
 
@@ -550,6 +567,12 @@ export class MmeSession implements EngineSession {
     const pausedSecs = this.pausedSince ? (now - this.pausedSince) / 1000 : 0;
     const [vl, al] = [this.laneOf("video"), this.laneOf("audio")];
     const t = v.currentTime;
+    // Ran dry while playing: refill a few seconds before resuming instead of stuttering on every fragment.
+    const vlane = this.laneOf("video");
+    if (vlane && this.resumed && !vlane.gate && !v.paused && !v.seeking && !v.ended && v.readyState < 3 && !this.buffered(t + 0.3)) {
+      this.resumed = false;
+      this.armGate();
+    }
     for (const l of this.lanes) if (l.held.length) this.pump(l);
     // Every lane done but the stream not ended: the last lane finished while the other buffer was busy (a trim behind
     // the playhead). Without endOfStream() playback stops a frame short of the end and "ended" never fires.
@@ -702,6 +725,13 @@ export class MmeSession implements EngineSession {
     const t = this.video?.currentTime ?? 0;
     let ahead = l.chunks.reduce((n, c) => (c.until > t ? n + c.bytes : n), 0) + l.appending;
     const cap = this.mseVideoCap * this.planner.squeeze(l.index);
+    if (l.gate > 0) {
+      const fresh = l.held.filter((h) => h.gen === l.gen);
+      const until = Math.max(fresh.length ? fresh[fresh.length - 1].until : 0, l.chunks.length ? l.chunks[l.chunks.length - 1].until : 0);
+      const bytes = fresh.reduce((n, h) => n + h.data.byteLength, 0);
+      if (until - t < l.gate && bytes + ahead < cap) return;
+      l.gate = 0;
+    }
     while (l.held.length) {
       const h = l.held[0];
       if (h.gen !== l.gen) {
@@ -720,6 +750,19 @@ export class MmeSession implements EngineSession {
       l.drained = null;
       f();
     }
+  }
+
+  /**
+   * After a seek to somewhere not buffered, or a stall, the browser resumes on the first fragment: on a link only a
+   * little faster than the film (a 4K remux), playback then ran on a few hundred milliseconds and stalled again and
+   * again, the sound cutting in and out. Hold the video until enough is ready to ride out the next dip: ½ s on a fast
+   * link, up to 2 s when the film only just arrives faster than it plays (from the measured lane speed).
+   */
+  private armGate() {
+    const l = this.laneOf("video");
+    if (!l || l.done) return;
+    const s = this.planner.speed(l.index);
+    l.gate = !(s > 0) ? 2 : s <= 1.05 ? GATE_MAX_S : Math.min(GATE_MAX_S, Math.max(0.5, 0.6 / (s - 1)));
   }
 
   /** Seconds buffered anywhere after the playhead on this lane (holes don't stop the count). */
@@ -1016,6 +1059,7 @@ export class MmeSession implements EngineSession {
     this.video?.removeEventListener("seeking", this.onSeeking);
     this.video?.removeEventListener("timeupdate", this.onTime);
     this.video?.removeEventListener("waiting", this.onTick);
+    this.video?.removeEventListener("playing", this.onPlaying);
     for (const l of this.lanes) l.gen = ++genCounter;
     for (const w of this.waiters.values()) w.reject(new Error("closed"));
     this.waiters.clear();
