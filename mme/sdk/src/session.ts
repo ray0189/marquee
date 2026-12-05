@@ -72,6 +72,8 @@ class Lane {
   speedWall = 0;
   /** Last time a hole in this lane's buffer was re-fetched. */
   lastHoleFix = 0;
+  /** Film time this run started from (its first key frame), once the worker has said. */
+  runFrom = -1;
   constructor(readonly kind: LaneKind) {}
   get index() {
     return this.kind === "video" ? 0 : 1;
@@ -377,6 +379,7 @@ export class MmeSession implements EngineSession {
         l.chain = l.chain.then(async () => {
           await this.idle(l);
           if (gen === l.gen && l.sb) l.sb.timestampOffset = m.offset; // before any of this run's data
+          if (gen === l.gen) l.runFrom = m.offset;
         });
         break;
       }
@@ -457,8 +460,19 @@ export class MmeSession implements EngineSession {
   private onSeeking = () => {
     const v = this.video;
     if (!v || !this.lanes.length) return;
-    if (!this.buffered(v.currentTime)) this.seekTo(v.currentTime);
+    if (this.buffered(v.currentTime) || this.arriving(v.currentTime)) return;
+    this.seekTo(v.currentTime);
   };
+
+  /**
+   * The running lanes started at or before `t` and are about to reach it: no restart needed. Typical case: the player
+   * sets the resume position right after opening at that same position, which threw away the first seconds already
+   * fetched and fetched them again.
+   */
+  private arriving(t: number) {
+    if (this.seeking || this.opening) return false;
+    return this.lanes.every((l) => !l.done && l.runFrom >= 0 && t >= l.runFrom - 0.05 && t <= Math.max(l.until, l.runFrom) + 3);
+  }
 
   private wantAt: number | null = null;
   private seeking = false;
@@ -746,6 +760,7 @@ export class MmeSession implements EngineSession {
 
   private startLane(l: Lane, start: number) {
     l.gen = ++genCounter;
+    l.runFrom = -1;
     l.running = true;
     l.lastChunkAt = performance.now();
     if (l.kind === "video") this.post({ t: "start", lane: "video", gen: l.gen, at: start, dovi: this.doviMode });

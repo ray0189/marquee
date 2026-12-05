@@ -16,6 +16,15 @@ const frame = (v: HTMLVideoElement, ms: number) =>
     v.addEventListener("loadeddata", ok, { once: true });
   });
 
+// Count lane starts (a restart shows up as a second video start).
+const starts: number[] = [];
+const post = Worker.prototype.postMessage;
+Worker.prototype.postMessage = function (this: Worker, m: unknown, ...rest: unknown[]) {
+  const x = m as { t?: string; lane?: string; at?: number };
+  if (x?.t === "start" && x.lane === "video") starts.push(+(x.at ?? 0).toFixed(2));
+  return (post as (...a: unknown[]) => void).call(this, m, ...rest);
+} as typeof Worker.prototype.postMessage;
+
 (async () => {
   const v = document.createElement("video");
   v.muted = true;
@@ -26,6 +35,8 @@ const frame = (v: HTMLVideoElement, ms: number) =>
   const open = Math.round(performance.now() - t0);
   v.src = s.url;
   s.bind(v);
+  // &resume=1: set the position again right away, as the app's player does when it resumes from history.
+  if (q.get("resume")) v.addEventListener("loadedmetadata", () => (v.currentTime = at + 0.4), { once: true });
   void v.play().catch(() => undefined);
   const ok = await frame(v, 60000);
   const first = Math.round(performance.now() - t0);
@@ -48,7 +59,7 @@ const frame = (v: HTMLVideoElement, ms: number) =>
     await new Promise((r) => setTimeout(r, 1000));
   }
   const st = s.stats?.() as { openPhases?: Record<string, number>; audioMix?: unknown } | undefined;
-  const res = { ok, open, firstFrame: first, at, seeks, phases: st?.openPhases, audioMix: st?.audioMix, video: (st as { video?: unknown } | undefined)?.video, audio: s.audios.map((a) => `${a.codec}${a.copy ? "" : "→" + a.out}`) };
+  const res = { ok, open, firstFrame: first, at, seeks, videoStarts: starts, phases: st?.openPhases, audioMix: st?.audioMix, video: (st as { video?: unknown } | undefined)?.video, audio: s.audios.map((a) => `${a.codec}${a.copy ? "" : "→" + a.out}`) };
   (window as unknown as { __res: unknown }).__res = res;
   out.textContent = JSON.stringify(res, null, 1);
   s.destroy();
