@@ -12,6 +12,8 @@ from . import logsafe
 
 logsafe.install()
 from .routes import admin, setup, watch
+from .routes import cloudflare as cloudflare_routes, ops
+from . import metrics
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -40,6 +42,9 @@ app = FastAPI(title="Marquee", docs_url=None, redoc_url=None, openapi_url=None, 
 app.include_router(watch.router, prefix="/api")
 app.include_router(setup.router, prefix="/api/admin/setup")
 app.include_router(admin.router, prefix="/api/admin")
+app.include_router(ops.router, prefix="/api/admin")
+app.include_router(cloudflare_routes.router, prefix="/api/admin/cloudflare")
+app.include_router(ops.viewer, prefix="/api")
 
 
 @app.get("/api/health")
@@ -70,3 +75,6 @@ async def torbox_error(request: Request, exc: torbox.TorBoxError):
     if isinstance(exc, torbox.TorBoxAuthError):
         return JSONResponse(status_code=503, content={"detail": {"code": exc.code, "message": "The server's TorBox key isn't working. Tell the owner."}})
     return JSONResponse(status_code=502, content={"detail": {"code": exc.code, "message": exc.detail or "TorBox returned an error."}})
+
+
+metrics.install(app)  # per-route-group response times for the admin Monitor tab (bounded keys)

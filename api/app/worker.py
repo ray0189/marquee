@@ -1,10 +1,17 @@
-"""Background jobs: library index sync (every 5 min) and TMDB -> Meilisearch ingest (daily)."""
+"""Background jobs: library index sync (every 5 min) and TMDB -> Meilisearch ingest (daily).
+
+Intervals and ingest concurrency come from the admin "Advanced" settings (runtime.library_sync_minutes,
+runtime.search_ingest_hours, runtime.worker_concurrency). The worker writes a heartbeat to Redis
+(worker:heartbeat) that the admin Monitor tab reads.
+"""
 
 import asyncio
+import json
 import logging
+import os
 import time
 
-from . import library, search, tmdb, torbox
+from . import advanced, library, search, tmdb, torbox
 from .config import cfg
 from .db import init_db
 from .rds import redis
@@ -13,20 +20,64 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("marquee.worker")
 
 
+_STARTED = time.time()
+_loops: dict[str, dict] = {}
+
+
+async def _runtime() -> advanced.Runtime:
+    try:
+        return (await advanced.get()).runtime
+    except Exception:  # noqa: BLE001  (database briefly unavailable: keep going with defaults)
+        return advanced.Runtime()
+
+
+def _loop_done(name: str, started: float, took_ms: int, interval_s: float, error: str | None = None) -> None:
+    st = _loops.setdefault(name, {"runs": 0, "failures": 0})
+    st["runs"] += 1
+    st["last_run_at"] = round(started)
+    st["last_ms"] = took_ms
+    st["interval_s"] = interval_s
+    if error:
+        st["failures"] += 1
+        st["last_error"] = error[:120]
+    else:
+        st["last_ok_at"] = round(time.time())
+        st.pop("last_error", None)
+
+
+async def heartbeat() -> None:
+    try:
+        await redis.set("worker:heartbeat", json.dumps({"at": time.time(), "pid": os.getpid(), "started_at": round(_STARTED), "loops": _loops}), ex=86400)
+    except Exception:  # noqa: BLE001
+        log.debug("heartbeat write failed", exc_info=True)
+
+
+async def heartbeat_loop() -> None:
+    while True:
+        await heartbeat()
+        await asyncio.sleep(30)
+
+
 async def library_loop() -> None:
     while True:
+        interval = (await _runtime()).library_sync_minutes * 60
+        t0, started, err = time.monotonic(), time.time(), None
         try:
             res = await library.sync()
             log.info("library sync: %s", res)
         except torbox.TorBoxError as e:
             log.warning("library sync skipped: %s", e)
-        except Exception:  # noqa: BLE001
+            err = f"provider: {e.code}"
+        except Exception as e:  # noqa: BLE001
             log.exception("library sync failed")
-        await asyncio.sleep(300)
+            err = type(e).__name__
+        _loop_done("library_sync", started, round((time.monotonic() - t0) * 1000), interval, err)
+        await heartbeat()
+        await asyncio.sleep(interval)
 
 
 async def ingest() -> None:
-    sem = asyncio.Semaphore(6)
+    sem = asyncio.Semaphore(max(1, _concurrency))
     total = 0
 
     async def page(mt: str, sort: str, n: int) -> None:
@@ -55,23 +106,37 @@ async def ingest() -> None:
 
 async def ingest_loop() -> None:
     while True:
+        every = (await _runtime()).search_ingest_hours * 3600
+        t0, started, err, ran = time.monotonic(), time.time(), None, False
         try:
             if await search.ensure_index():
                 last = await redis.get("search:last_ingest")
                 empty = (await search.count() or 0) == 0
-                if empty or not last or time.time() - int(last) > 86400:
+                if empty or not last or time.time() - int(last) > every:
                     log.info("starting search ingest")
+                    ran = True
                     await ingest()
             else:
                 log.warning("meilisearch not reachable, retrying")
-        except Exception:  # noqa: BLE001
+                err = "meilisearch unreachable"
+        except Exception as e:  # noqa: BLE001
             log.exception("ingest failed")
-        await asyncio.sleep(3600)
+            err = type(e).__name__
+        if ran or err:
+            _loop_done("search_ingest", started, round((time.monotonic() - t0) * 1000), every, err)
+        await heartbeat()
+        await asyncio.sleep(3600)  # checks hourly whether the refresh interval has passed
+
+
+_concurrency = advanced.Runtime().worker_concurrency
 
 
 async def main() -> None:
+    global _concurrency
     await init_db()
-    await asyncio.gather(library_loop(), ingest_loop())
+    _concurrency = (await _runtime()).worker_concurrency  # read once at start (listed in advanced.RESTART_REQUIRED)
+    log.info("worker started: ingest concurrency %d", _concurrency)
+    await asyncio.gather(library_loop(), ingest_loop(), heartbeat_loop())
 
 
 if __name__ == "__main__":

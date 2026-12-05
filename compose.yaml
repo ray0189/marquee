@@ -1,6 +1,10 @@
 name: marquee
 
 # Bounded container logs (Docker's default json-file driver grows without limit on a small VPS disk).
+# Memory caps (mem_limit) are guard rails sized for a 2 GB VPS: they stop one runaway container (a huge library
+# sync, a Meilisearch re-index) from taking the whole machine down, they are not reservations, and each can be
+# raised in .env (e.g. API_MEM_LIMIT=1g). They are estimates, not measurements; check real use in the admin
+# Monitor tab or with `docker stats`, and raise any limit a container keeps getting close to.
 x-logging: &logging
   driver: json-file
   options: { max-size: "10m", max-file: "3" }
@@ -42,12 +46,14 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    mem_limit: ${WEB_MEM_LIMIT:-128m}
     networks: [edge]
     logging: *logging
     restart: unless-stopped
 
   api:
     <<: *api
+    mem_limit: ${API_MEM_LIMIT:-640m}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/health').status==200 else 1)"]
       interval: 10s
@@ -62,6 +68,7 @@ services:
   worker:
     <<: *api
     command: ["python", "-m", "app.worker"]
+    mem_limit: ${WORKER_MEM_LIMIT:-384m}
     depends_on:
       api: { condition: service_healthy }
 
@@ -72,6 +79,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-marquee}
       POSTGRES_DB: marquee
     volumes: [pgdata:/var/lib/postgresql/data]
+    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
     networks: [backend]
     logging: *logging
     healthcheck:
@@ -85,6 +93,8 @@ services:
     # Cap memory; only keys with an expiry (caches) may be evicted, never the library index or settings.
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
     volumes: [redisdata:/data]
+    # maxmemory 256mb plus headroom for the AOF rewrite fork.
+    mem_limit: ${REDIS_MEM_LIMIT:-448m}
     networks: [backend]
     logging: *logging
     healthcheck:
@@ -99,7 +109,12 @@ services:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-marquee-internal-meili-key}
       MEILI_ENV: production
       MEILI_NO_ANALYTICS: "true"
+      # Indexing (the daily catalogue refresh) is Meilisearch's only heavy moment. Bound its RAM and give it one
+      # thread so searches and the API stay responsive on 1 vCPU; raise both on a bigger server.
+      MEILI_MAX_INDEXING_MEMORY: ${MEILI_MAX_INDEXING_MEMORY:-201326592}  # bytes (192 MiB)
+      MEILI_MAX_INDEXING_THREADS: ${MEILI_MAX_INDEXING_THREADS:-1}
     volumes: [meilidata:/meili_data]
+    mem_limit: ${MEILI_MEM_LIMIT:-512m}
     networks: [backend]
     logging: *logging
     restart: unless-stopped
@@ -113,6 +128,7 @@ services:
     volumes:
       - ${BACKUP_DIR:-./backups}:/backups
       - appdata:/data:ro
+    mem_limit: ${BACKUP_MEM_LIMIT:-256m}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -164,6 +180,7 @@ services:
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     depends_on: [web]
+    mem_limit: ${CLOUDFLARED_MEM_LIMIT:-128m}
     networks: [edge]
     logging: *logging
     restart: unless-stopped
