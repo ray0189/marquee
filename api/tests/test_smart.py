@@ -69,8 +69,12 @@ def test_device_paths():
     assert smart.playback_path(parse("Film.2020.2160p.x265.mkv"), weak, P, True)[0] == "provider_transcode"
     legacy = smart.DeviceProfile(engine="legacy", cores=2)
     assert smart.playback_path(parse("Film.2020.2160p.x265.mkv"), legacy, P, False)[2][-1] == "likely unplayable on this device"
+    # With the engine, a "DV"-only name is played from the file (profile 8 shows its HDR10 layer; the engine itself
+    # hands profile 5 to the conversion); the legacy player still can't, so that goes to the conversion up front.
     dv = smart.playback_path(parse("Film.2160p.DV.x265.mkv"), smart.DeviceProfile(hevc=True), P, True)
-    assert dv[0] == "provider_transcode" and any("Dolby Vision" in r for r in dv[2])
+    assert dv[0] != "provider_transcode" and any("Dolby Vision" in r for r in dv[2])
+    dv_legacy = smart.playback_path(parse("Film.2160p.DV.x265.mkv"), smart.DeviceProfile(hevc=True, engine="legacy"), P, True)
+    assert dv_legacy[0] == "provider_transcode"
 
 
 def test_largest_is_not_best_and_throughput_matters():

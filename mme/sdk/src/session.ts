@@ -104,6 +104,8 @@ export class MmeSession implements EngineSession {
   private subtitleLog = new Map<number, { start: number; end: number; text?: string; data: Uint8Array }[]>();
 
   private mse = new (msConstructor()!)();
+  /** ManagedMediaSource's streaming hint; null where the browser has none. */
+  private osStreaming: boolean | null = null;
   private worker: Worker;
   private planner: InstanceType<MmeCore["BufferPlanner"]>;
   private recovery: InstanceType<MmeCore["Recovery"]>;
@@ -145,6 +147,14 @@ export class MmeSession implements EngineSession {
 
   private constructor(private source: string | Blob, private startAt: number, private core: MmeCore) {
     this.url = URL.createObjectURL(this.mse);
+    // ManagedMediaSource (iPhone/iPad): the OS says when it wants data ("startstreaming") and when it has enough
+    // ("endstreaming", e.g. on battery or a cellular link). Fetching past that wastes power and gets evicted.
+    const mms = this.mse as MediaSource & { streaming?: boolean };
+    if (isManagedMse() || "streaming" in mms) {
+      this.osStreaming = mms.streaming ?? true;
+      this.mse.addEventListener("startstreaming", () => (this.osStreaming = true));
+      this.mse.addEventListener("endstreaming", () => (this.osStreaming = false));
+    }
     this.src = typeof source === "string" ? source : this.url;
     // Memory budget from the device class, navigator.deviceMemory and the viewer's buffering preference: separate
     // hard byte caps for the video and audio SourceBuffers, the reader cache, and the time window.
@@ -235,6 +245,7 @@ export class MmeSession implements EngineSession {
     }
     if (p.t !== "probe" || !p.ok) throw new MmeUnsupported("unreadable");
     this.videoCodecString = p.codec;
+    if (p.dovi && this.backend !== "libav") this.chooseDolbyVision(p.dovi);
     this.container = p.container;
     this.duration = p.duration;
     this.info = { width: p.width, height: p.height, fps: p.fps, hdr: p.hdr, workerMs: p.ms };
@@ -287,6 +298,33 @@ export class MmeSession implements EngineSession {
     const best = this.audios.reduce((bi, a, i, all) => (audioScore(a, preferredLang) > audioScore(all[bi], preferredLang) ? i : bi), 0);
     this.audioIndex = this.audios.length ? best : 0;
   }
+
+  /**
+   * Dolby Vision, decided from the file's own configuration record:
+   *  - a browser that decodes it (Safari on Apple hardware) gets real Dolby Vision: the record is added to the
+   *    sample entry, and profile 5 (no HEVC-compatible base layer) is labelled dvh1;
+   *  - elsewhere, profiles 7 and 8 play their HDR10 / SDR / HLG base layer as plain HEVC;
+   *  - profile 5 elsewhere can't be shown with correct colours, so the file goes to the server's conversion.
+   */
+  private chooseDolbyVision(d: { profile: number; level: number; compat: number; bl: boolean; el: boolean }) {
+    const pp = String(d.profile).padStart(2, "0");
+    const ll = String(Math.max(1, d.level)).padStart(2, "0");
+    const native = (d.profile === 5 || d.profile === 8) && msTypeOk(`video/mp4; codecs="dvh1.${pp}.${ll}"`);
+    const base = d.bl && [1, 2, 4, 6].includes(d.compat);
+    const layer = ["", "HDR10", "SDR", "", "HLG", "", "HDR10"][d.compat] ?? "";
+    if (native) {
+      this.doviMode = d.profile === 5 ? "dvh1" : "box";
+      if (d.profile === 5) this.videoCodecString = `dvh1.${pp}.${ll}`;
+      this.dolbyVision = `Dolby Vision profile ${d.profile}${d.compat ? "." + d.compat : ""}, decoded by the browser`;
+    } else if (base) {
+      this.dolbyVision = `Dolby Vision profile ${d.profile}.${d.compat}: playing its ${layer} layer (no Dolby Vision decoder here)`;
+    } else {
+      throw new MmeUnsupported(`Dolby Vision profile ${d.profile} has no ${d.profile === 5 ? "HDR10" : "compatible"} layer this browser can show`);
+    }
+  }
+
+  private doviMode: "box" | "dvh1" | undefined;
+  private dolbyVision: string | undefined;
 
   // --- worker messages -----------------------------------------------------------------------
 
@@ -452,7 +490,7 @@ export class MmeSession implements EngineSession {
       this.recovery.on_healthy(now, now - this.healthySince);
     }
     this.lastTime = v.currentTime;
-    if (Math.abs(v.currentTime - this.lastTrim) < 5) return;
+    if (this.opening || this.seeking || Math.abs(v.currentTime - this.lastTrim) < 5) return;
     this.lastTrim = v.currentTime;
     for (const l of this.lanes) {
       const rate = this.planner.rate(l.index);
@@ -484,7 +522,9 @@ export class MmeSession implements EngineSession {
       // right after a seek the bitrate estimate can be stale, and the time target alone let 4K overshoot Chrome's
       // ~150 MB video cap (Chrome then evicts data ahead of the playhead, leaving holes).
       const budget = this.planner.byte_budget(l.index, bytesAhead, l.maxChunk);
-      const run = budget > 0 && this.planner.pace(l.index, this.bufferedAheadTotal(l), queuedSecs, l.until, other?.until ?? 0, !!other && !other.done, pausedSecs);
+      // The OS asked us to stop fetching (ManagedMediaSource): only keep a few seconds ahead so playback can't starve.
+      const osHold = this.osStreaming === false && this.bufferedAheadTotal(l) > 6;
+      const run = !osHold && budget > 0 && this.planner.pace(l.index, this.bufferedAheadTotal(l), queuedSecs, l.until, other?.until ?? 0, !!other && !other.done, pausedSecs);
       // Throughput: film seconds produced per wall second while the lane was allowed to run.
       if (l.running && run) {
         l.speedWall += TICK_MS / 1000;
@@ -646,6 +686,9 @@ export class MmeSession implements EngineSession {
     await this.idle(l);
     if (this.mse.readyState === "open") l.sb!.abort();
     await this.removeRange(l, 0, Infinity);
+    // A buffer trim queued by timeupdate can start in the same turn as our "updateend": wait until it's really idle
+    // (checked and acted on without yielding), or changeType throws InvalidStateError.
+    while (l.sb!.updating) await this.idle(l);
     if (typeof l.sb!.changeType === "function") l.sb!.changeType(mime);
     else {
       this.mse.removeSourceBuffer(l.sb!);
@@ -696,7 +739,7 @@ export class MmeSession implements EngineSession {
     l.gen = ++genCounter;
     l.running = true;
     l.lastChunkAt = performance.now();
-    if (l.kind === "video") this.post({ t: "start", lane: "video", gen: l.gen, at: start });
+    if (l.kind === "video") this.post({ t: "start", lane: "video", gen: l.gen, at: start, dovi: this.doviMode });
     else {
       const a = this.audios[this.audioIndex];
       this.post({ t: "start", lane: "audio", gen: l.gen, at: start, audioIndex: a.index, copy: a.copy, duration: this.duration });
@@ -849,6 +892,7 @@ export class MmeSession implements EngineSession {
       network: { measuredMbps: this.netBps ? this.netBps / 1e6 : null, headroom: headroom || null, readCachedMB: this.readCacheBytes / MB },
       audioMix: this.audioLayout,
       openPhases: this.openPhases,
+      dolbyVision: this.dolbyVision,
       decodeRate: this.decodeRate ? { ...this.decodeRate, level: this.governor?.level() ?? 0 } : null,
       holesRefilled: this.holesRefilled,
       paused: !!this.video?.paused,

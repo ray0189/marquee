@@ -42,7 +42,7 @@ export type ToWorker =
   /** Software-decode governor step: applied from the next run (the session restarts the lanes right after). */
   | { t: "tune"; skipLoopFilter: string; height: number }
   | { t: "prepare"; copyable: boolean[]; aacMse: boolean; flacMse: boolean }
-  | { t: "start"; lane: "video"; gen: number; at: number }
+  | { t: "start"; lane: "video"; gen: number; at: number; dovi?: "box" | "dvh1" }
   | { t: "start"; lane: "audio"; gen: number; at: number; audioIndex: number; copy: boolean; duration: number }
   /** budget: bytes the lane may still send before the next pace message (the main thread's byte cap). */
   | { t: "pace"; lane: LaneKind; gen: number; run: boolean; budget?: number }
@@ -70,6 +70,8 @@ export type ToMain =
       ms: number;
       /** Time spent in each open step (ms) and the range requests made, for diagnostics. */
       phases?: Record<string, number>;
+      /** Dolby Vision configuration found in the file (profile, level, base-layer compatibility). */
+      dovi?: { profile: number; level: number; compat: number; bl: boolean; el: boolean };
       /** "libav": demuxed by FFmpeg; video copied (copyVideo) or decoded and re-encoded to H.264 (transcode). */
       backend?: "mediabunny" | "libav";
       transcode?: { from: string; decoder: "webcodecs" | "software" };

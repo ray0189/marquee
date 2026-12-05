@@ -207,8 +207,31 @@ Verified:
   "ended" more than 60 s short of it is treated as a stall (recovery ladder), not the end.
 - History saves throttled to one per 5 s unless the position jumped (the live log showed 34 PUTs in a burst).
 
+- Live after redeploy (ea440d3): TLOU S1E1 (11 GB MKV, TrueHD) playing 5.8 s after page open (was ~11.5 s), MME,
+  no recoveries.
+- Faster first frame and seeks: the muxer only cut fMP4 fragments at key frames, so the browser got nothing until a
+  whole group of pictures had arrived (2–10 s of video; 15–50 MB for a 4K remux). The video lane now cuts ~0.3 s
+  fragments at anchor frames for the first 4 s after a start/seek (1 s after), and `fmp4-flags.ts` puts the true
+  sync flags back in each moof. Local, 40 Mbit/s + 200 ms: first frame 2.7 → 1.7 s, seek 2.0 → 1.15 s.
+  Remaining: mediabunny parses a Matroska cluster only once all of it has arrived (one connection). A parallel
+  block-cache under UrlSource was tried and removed: no clear gain on the local HTTP/1.1 test server (6-connection
+  limit); worth re-testing over HTTP/2.
+- Safari/iPad: MME preferred ManagedMediaSource wherever it existed but only disabled remote playback where it was
+  the *only* option (iPhone), so on iPad/Mac Safari the source could never open (15 s start watchdog → TorBox
+  transcode: matches the 24 s iPad start). Now classic MediaSource where it exists, ManagedMediaSource only on iPhone,
+  and its startstreaming/endstreaming hints pace fetching. HEVC from Matroska is labelled "hvc1" (the muxer's actual
+  sample entry); Safari rejects "hev1", which sent HEVC to software decoding.
+- Dolby Vision from the file, not the name: the worker reads the DOVI record (Matroska BlockAdditionMapping or MP4
+  dvcC/dvvC) from the first 256 KB. Profiles 7/8 play their HDR10/SDR/HLG layer; Safari with a DV decoder gets real
+  DV (record added to the sample entry, profile 5 as dvh1); profile 5 elsewhere goes to the conversion. The plan and
+  the server ranking no longer send "DV"-only names to TorBox when the engine can decide; the conversion is warmed
+  only for DV-only names. Diagnostics show the Dolby Vision mode.
+- Fixed: buffer reset raced a timeupdate trim (InvalidStateError on changeType after a seek).
+
 Not yet done / not verified:
-- Live re-test of the MKV open time and the episode-jump fix after redeploy.
+- Safari/iPadOS still untested on a device: the iOS 27 simulator's Safari would not open pages in this session.
+  Real Dolby Vision output needs Apple hardware with a DV display; only unit-tested (record parsing, sample entry).
+- Live re-test of the episode-jump fix (watch to the end).
 - Real provider accounts beyond TorBox; Safari/Firefox; mobile devices (the iOS Simulator panel would not attach in this session).
 - The changes above are unit-tested and type-checked, not yet measured on the real iPad/server.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

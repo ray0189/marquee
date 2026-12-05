@@ -73,6 +73,8 @@ export function collect(i: DiagInput): DiagRow[] {
     : (i.hints?.audio ?? []).join(", ");
   add("Codecs", [vcodec && `video ${vcodec}`, acodec && `audio ${acodec}`, i.hints?.container && `in ${i.hints.container}`].filter(Boolean).join(" · "));
   if (v && v.videoWidth) add("Picture", `${v.videoWidth}×${v.videoHeight}${i.hints?.hdr.length ? ` · ${i.hints.hdr.join("/")}` : ""}`);
+  const dvDesc = (st as { dolbyVision?: string } | null)?.dolbyVision;
+  if (dvDesc) add("Dolby Vision", dvDesc);
   const dur = v && isFinite(v.duration) ? v.duration : 0;
   add("Bitrate", i.file && i.file.size > 0 && dur > 60 ? `${((i.file.size * 8) / dur / 1e6).toFixed(1)} Mbps average` : null);
   // One source of truth for network and buffer figures, the same one the engine's own diagnostics use.

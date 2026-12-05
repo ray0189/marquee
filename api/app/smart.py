@@ -306,6 +306,11 @@ def playback_path(rel: Release, dev: DeviceProfile | None, p: Prefs, can_transco
         if "HDR" in rel.hdr or "HDR10+" in rel.hdr:
             pts -= 30
             why.append("Dolby Vision shown as HDR10")
+        elif dev.mse and dev.engine != "legacy" and dev.hevc:
+            # The engine reads the file's Dolby Vision record: profile 8 (the usual "DV" web release) plays its HDR10
+            # layer, and only profile 5 goes to the provider's conversion. Unknown until the file is opened.
+            pts -= 60
+            why.append("Dolby Vision: HDR10 layer if the file has one, else converted")
         else:
             pts -= 150
             why.append("Dolby Vision without HDR10 fallback: colours may be wrong")

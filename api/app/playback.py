@@ -129,7 +129,10 @@ def _warm(coro) -> None:
 def _likely_transcode(hints: dict) -> bool:
     # DTS and TrueHD are decoded on the viewer's device now, so only Dolby Vision (non-Apple) still lands on
     # TorBox's transcode often enough to be worth starting early.
-    return "DV" in (hints.get("hdr") or [])
+    # Only names that say Dolby Vision *without* an HDR10 layer: a "DV HDR10" file plays its HDR10 layer in the engine,
+    # so warming a conversion for it would only cost the provider work.
+    hdr = hints.get("hdr") or []
+    return "DV" in hdr and not any(h != "DV" for h in hdr)
 
 
 def _short(name: str) -> str:

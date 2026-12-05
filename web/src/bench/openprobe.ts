@@ -1,4 +1,7 @@
-/** Dev tool: time how MME opens one file. /openprobe.html?src=<url>&at=<seconds>. Prints the open timeline. */
+/**
+ * Dev tool: time how MME opens one file. /openprobe.html?src=<url>&at=<seconds>[&seek=<s>,<s>…]. Prints the open
+ * timeline and, for each seek target, the time until the picture moves again from there.
+ */
 import { MmeSession } from "@marquee/mme/session";
 
 const q = new URLSearchParams(location.search);
@@ -27,8 +30,25 @@ const frame = (v: HTMLVideoElement, ms: number) =>
   const ok = await frame(v, 60000);
   const first = Math.round(performance.now() - t0);
   await new Promise((r) => setTimeout(r, 1500));
+  const seeks: Record<string, number> = {};
+  for (const target of (q.get("seek") ?? "").split(",").filter(Boolean).map(Number)) {
+    const t1 = performance.now();
+    v.currentTime = target;
+    // Event-driven (no polling timers): a background tab clamps timers to 1 s and would quantise the result.
+    await new Promise<void>((r) => {
+      const check = () => {
+        if (!v.seeking && v.readyState >= 3 && v.currentTime >= target - 0.5 && v.currentTime < target + 30) {
+          for (const e of ["seeked", "canplay", "canplaythrough", "timeupdate", "playing"]) v.removeEventListener(e, check);
+          r();
+        }
+      };
+      for (const e of ["seeked", "canplay", "canplaythrough", "timeupdate", "playing"]) v.addEventListener(e, check);
+    });
+    seeks[target] = Math.round(performance.now() - t1);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
   const st = s.stats?.() as { openPhases?: Record<string, number>; audioMix?: unknown } | undefined;
-  const res = { ok, open, firstFrame: first, at, phases: st?.openPhases, audioMix: st?.audioMix, video: (st as { video?: unknown } | undefined)?.video, audio: s.audios.map((a) => `${a.codec}${a.copy ? "" : "→" + a.out}`) };
+  const res = { ok, open, firstFrame: first, at, seeks, phases: st?.openPhases, audioMix: st?.audioMix, video: (st as { video?: unknown } | undefined)?.video, audio: s.audios.map((a) => `${a.codec}${a.copy ? "" : "→" + a.out}`) };
   (window as unknown as { __res: unknown }).__res = res;
   out.textContent = JSON.stringify(res, null, 1);
   s.destroy();

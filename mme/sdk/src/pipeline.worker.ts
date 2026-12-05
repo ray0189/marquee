@@ -8,6 +8,8 @@
  */
 import type { Conversion, EncodedPacket, EncodedPacketSink, EncodedVideoPacketSource, Input, InputAudioTrack, InputVideoTrack, Output } from "mediabunny";
 import { frameRate } from "./fps";
+import { SyncFlagFixer } from "./fmp4-flags";
+import { addDoviBox, findDovi, type DoviConfig } from "./dovi";
 import type { ToMain, ToWorker, LaneKind } from "./protocol";
 import type { LibavBackend } from "./libav-backend";
 import { loadCore } from "./core";
@@ -94,6 +96,9 @@ async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
   const mark = (k: string, from: number) => (phases[k] = Math.round(performance.now() - from));
   net.requests = 0;
   net.bytes = 0;
+  dovi = null;
+  // The Dolby Vision record isn't exposed by the demuxer: read it from the file's first 256 KB, alongside the probe.
+  const head = (typeof src === "string" ? countingFetch(src, { headers: { Range: "bytes=0-262143" } }).then((r) => (r.status === 206 ? r.arrayBuffer() : (void r.body?.cancel(), null))) : src.slice(0, 262144).arrayBuffer()).catch(() => null);
   input = new mb.Input({
     source:
       typeof src === "string"
@@ -105,7 +110,9 @@ async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
   mark("tracks", t0);
   if (!video) return post({ t: "probe", ok: false, reason: "No video track" });
   const [codec, container, duration, width, height, hdr] = await Promise.all([
-    video.getCodecParameterString().then((c) => c ?? ""),
+    // The muxer always writes an 'hvc1' (parameter sets in the config) / 'avc1' sample entry, so say so: Safari's
+    // MediaSource rejects "hev1." (as Matroska HEVC is labelled), which sent every HEVC file to software decoding.
+    video.getCodecParameterString().then((c) => (c ?? "").replace(/^hev1\./, "hvc1.").replace(/^avc3\./, "avc1.")),
     input.getMimeType().catch(() => ""),
     input.getDurationFromMetadata().then((d) => d ?? input!.computeDuration()),
     video.getDisplayWidth().catch(() => 0),
@@ -128,10 +135,16 @@ async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
     })),
   );
   audioCodecs = audio.map((a) => a.codec);
+  if (/^(hvc1|hev1|dvh1|dvhe)\./.test(codec)) {
+    const bytes = await head;
+    dovi = bytes ? findDovi(new Uint8Array(bytes)) : null;
+  } else void head;
+  mark("dovi", t0);
   mark("total", t0);
   phases.requests = net.requests;
   phases.kB = Math.round(net.bytes / 1024);
-  post({ t: "probe", ok: true, codec, container: container.split(";")[0].trim(), duration, width, height, fps, hdr, audio, ms: performance.now() - t0, phases });
+  const dv = dovi ? { profile: dovi.profile, level: dovi.level, compat: dovi.compat, bl: dovi.bl, el: dovi.el } : undefined;
+  post({ t: "probe", ok: true, codec, container: container.split(";")[0].trim(), duration, width, height, fps, hdr: hdr || !!dovi, audio, ms: performance.now() - t0, phases, dovi: dv });
 }
 
 async function prepare(copyable: boolean[], aacMse: boolean, flacMse: boolean) {
@@ -152,19 +165,34 @@ async function prepare(copyable: boolean[], aacMse: boolean, flacMse: boolean) {
   post({ t: "prepared", decodable, encoder });
 }
 
-function newOutput(k: LaneKind, gen: number, untilRef: { v: number }) {
+function newOutput(k: LaneKind, gen: number, untilRef: { v: number }, minFragment = 1, fix?: SyncFlagFixer) {
   return new mb.Output({
-    format: new mb.Mp4OutputFormat({ fastStart: "fragmented", minimumFragmentDuration: 1 }),
-    target: new mb.StreamTarget(new WritableStream({ write: (chunk) => send(k, gen, chunk.data, untilRef.v) }), { chunked: false }),
+    format: new mb.Mp4OutputFormat({ fastStart: "fragmented", minimumFragmentDuration: minFragment }),
+    target: new mb.StreamTarget(
+      new WritableStream({
+        write: (chunk) => {
+          if (!fix) return send(k, gen, chunk.data, untilRef.v);
+          for (const b of fix.feed(chunk.data)) send(k, gen, b, untilRef.v);
+        },
+      }),
+      { chunked: false },
+    ),
   });
 }
+
+/** Fragment length while the picture is starting (the first seconds after a start or seek), then afterwards. */
+const CUT_START_S = 0.3;
+const CUT_S = 1;
+const CUT_START_WINDOW_S = 4;
 
 const FPS_SAMPLE = 48;
 /**
  * Video lane: copy the packets untouched (the browser's hardware decoder does the work). The file's own key-frame
  * marks are trusted (Blu-ray encodes are open-GOP), and leading frames of the first group are dropped.
  */
-async function startVideo(gen: number, at: number) {
+let dovi: DoviConfig | null = null;
+
+async function startVideo(gen: number, at: number, doviMode?: "box" | "dvh1") {
   const sink: EncodedPacketSink = new mb.EncodedPacketSink(video!);
   const first = (await sink.getKeyPacket(at)) ?? (await sink.getFirstKeyPacket());
   if (!first) throw new Error("unsupported: no key frame to start from");
@@ -172,7 +200,11 @@ async function startVideo(gen: number, at: number) {
   const base = first.timestamp;
   post({ t: "started", lane: "video", gen, offset: base });
   const until = { v: 0 };
-  const output: Output = newOutput("video", gen, until);
+  const fix = new SyncFlagFixer();
+  // A browser that decodes Dolby Vision gets the file's configuration record in the sample entry.
+  const dv = dovi;
+  if (doviMode && dv) fix.onMoov = (moov) => addDoviBox(moov, dv, doviMode === "dvh1");
+  const output: Output = newOutput("video", gen, until, 0.2, fix);
   const source: EncodedVideoPacketSource = new mb.EncodedVideoPacketSource((await video!.getCodec())!);
   output.addVideoTrack(source);
   await output.start();
@@ -180,6 +212,8 @@ async function startVideo(gen: number, at: number) {
   const meta = { decoderConfig: (await video!.getDecoderConfig()) ?? undefined };
   let n = 0;
   let firstGop = true;
+  let maxPts = -Infinity;
+  let lastCut = base;
   const stamps: number[] = [];
   for await (const p of sink.packets(first) as AsyncIterable<EncodedPacket>) {
     if (!alive("video", gen)) return;
@@ -198,7 +232,13 @@ async function startVideo(gen: number, at: number) {
       if (!alive("video", gen)) return;
     }
     until.v = p.timestamp;
-    await source.add(p.clone({ timestamp: p.timestamp - base }), n === 1 ? meta : undefined);
+    // Cut a fragment at an anchor frame (later than everything before it) every CUT_* seconds; see fmp4-flags.ts.
+    const real = p.type === "key";
+    const cut = real || (p.timestamp > maxPts && p.timestamp - lastCut >= (p.timestamp - base < CUT_START_WINDOW_S ? CUT_START_S : CUT_S));
+    if (cut) lastCut = p.timestamp;
+    maxPts = Math.max(maxPts, p.timestamp);
+    fix.push(real);
+    await source.add(p.clone({ timestamp: p.timestamp - base, type: cut ? "key" : "delta" }), n === 1 ? meta : undefined);
   }
   if (!alive("video", gen)) return;
   await output.finalize();
@@ -210,7 +250,7 @@ async function startAudio(gen: number, at: number, index: number, copy: boolean,
   trace(`audio start gen=${gen} at=${at.toFixed(1)}`);
   post({ t: "started", lane: "audio", gen, offset: at });
   const until = { v: at };
-  const output = newOutput("audio", gen, until);
+  const output = newOutput("audio", gen, until, 0.5);
   const wanted = tracks[index];
   // Converted sound is mixed to stereo by MME's own layout-aware mixer (downmix.ts / Rust core), not by
   // mediabunny's, which keeps only the first two channels of 3.0/5.0/6.1/7.1 and so lost the dialogue.
@@ -353,7 +393,7 @@ async function handle(m: ToWorker) {
           libavBackend.start(m.lane, m.gen, m.at, m.lane === "audio" ? m.audioIndex : 0);
           break;
         }
-        const run = m.lane === "video" ? startVideo(m.gen, m.at) : startAudio(m.gen, m.at, m.audioIndex, m.copy, m.duration);
+        const run = m.lane === "video" ? startVideo(m.gen, m.at, m.dovi) : startAudio(m.gen, m.at, m.audioIndex, m.copy, m.duration);
         run.catch((e) => {
           if (alive(m.lane, m.gen) && !/cancel/i.test(errMsg(e))) post({ t: "error", lane: m.lane, gen: m.gen, message: errMsg(e) });
         });

@@ -76,6 +76,8 @@ export interface EngineStats {
   audioMix?: { layout: string; channels: number; impl: "wasm" | "js" } | null;
   /** Open timeline in ms since open() began: probe steps (probe.*), audio decoder setup (prepared), first media per lane (first.*). */
   openPhases?: Record<string, number>;
+  /** How a Dolby Vision file is being shown (browser decoder, or its base layer), when it is one. */
+  dolbyVision?: string;
   /** Re-encode path: decode rate vs the film's frame rate, output height, governor level. */
   decodeRate?: { fps: number; contentFps: number; height: number; level: number } | null;
   holesRefilled?: number;
