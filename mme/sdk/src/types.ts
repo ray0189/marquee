@@ -51,6 +51,8 @@ export interface LaneStats {
   speed?: number;
   /** Bytes held ahead of the playhead (appended + queued), MB, and the lane's hard cap. */
   bytesAheadMB?: number;
+  /** Video held in memory past the SourceBuffer cap, waiting for room. */
+  reserveMB?: number;
   capMB?: number;
 }
 
@@ -69,7 +71,7 @@ export interface EngineStats {
   decode: import("./capabilities").DecodeCaps | null;
   workerMs: number;
   /** Memory budget in use (MB) and the time window (s). */
-  budget?: { videoMB: number; audioMB: number; readCacheMB: number; minAhead: number; maxAhead: number };
+  budget?: { videoMB: number; reserveMB?: number; audioMB: number; readCacheMB: number; minAhead: number; maxAhead: number };
   /** Network throughput measured on range requests (FFmpeg path), and how many times faster than the stream. */
   network?: { measuredMbps: number | null; headroom: number | null; readCachedMB: number };
   /** Source layout of the converted audio track and which mixer made the stereo (null: copied, not converted). */

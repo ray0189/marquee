@@ -229,11 +229,20 @@ Verified:
 - Seeks keep the minute buffered before the target (nothing ahead, so the byte budget is unaffected): stepping back
   after a jump plays from memory, 1.15 s → 0.1 s locally.
 - Fixed: buffer reset raced a timeupdate trim (InvalidStateError on changeType after a seek).
+- 4K freezes: Chrome's video SourceBuffer holds ~110 MB, only 15–20 s of a 4K remux (live: 13–21 s ahead), so any
+  slow patch on the network froze the picture. Desktops (8 GB+, or unknown) now keep a 320 MB reserve in memory on
+  top (scaled by the buffering preference), appended as playback frees room: ~45–50 s more cushion for 4K. The reader
+  cache goes to 128 MB there, and the lanes are kept within it at the measured video bitrate (the audio lane read the
+  file a second time once it ran further ahead than the cache: Matroska clusters carry video and audio together).
+  Local, 1080p TrueHD file: buffer at the 110 MB cap plus a growing reserve, 303 MB served for ~270 MB of video.
+- Fixed: the stream could stop a frame short of the end with no "ended" (endOfStream() skipped while the other
+  buffer was busy, never retried). Now retried every tick; locally plays to 420.03/420.03 s and fires "ended".
 
 Not yet done / not verified:
 - Safari/iPadOS still untested on a device: the iOS 27 simulator's Safari would not open pages in this session.
   Real Dolby Vision output needs Apple hardware with a DV display; only unit-tested (record parsing, sample entry).
 - Live re-test of the episode-jump fix (watch to the end).
+- 4K reserve not yet measured on the live server (only locally at 1080p).
 - Real provider accounts beyond TorBox; Safari/Firefox; mobile devices (the iOS Simulator panel would not attach in this session).
 - The changes above are unit-tested and type-checked, not yet measured on the real iPad/server.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

@@ -46,6 +46,15 @@ const deviceClass = (): number => {
 };
 
 let genCounter = 0;
+/**
+ * Video reserve kept in memory past the SourceBuffer cap: desktops with memory to spare (unknown memory on a desktop
+ * counts as 8 GB, as in the planner). ~320 MB is 45–50 s more of a 4K remux; scaled by the buffering preference.
+ */
+export const videoReserve = (cls: number, memGb: number, scale: number): number => {
+  const mem = memGb > 0 ? memGb : cls === 2 ? 8 : 4;
+  if (cls !== 2 || mem < 8) return 0;
+  return Math.round(320 * Math.min(Math.max(scale || 1, 0.5), 1.6)) * 1048576;
+};
 const deviceMemory = (): number => (typeof navigator !== "undefined" ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 0 : 0);
 
 class Lane {
@@ -53,7 +62,13 @@ class Lane {
   chain: Promise<void> = Promise.resolve();
   gen = 0;
   appended = 0;
-  queued = 0; // bytes received from the worker, not yet appended
+  queued = 0; // bytes received from the worker, not yet appended (reserve included)
+  /** Video fragments held in memory past the SourceBuffer's cap (the reserve), appended as playback makes room. */
+  held: { data: Uint8Array; until: number; gen: number }[] = [];
+  /** Bytes handed to the append chain and not yet appended. */
+  appending = 0;
+  /** Runs once the reserve is empty (the end of a run that still had fragments in memory). */
+  drained: (() => void) | null = null;
   until = 0; // absolute film time produced through
   done = false;
   /** Times this lane stopped before the end of the file and was resumed (see "done"). */
@@ -112,6 +127,9 @@ export class MmeSession implements EngineSession {
   private osStreaming: boolean | null = null;
   private worker: Worker;
   private planner: InstanceType<MmeCore["BufferPlanner"]>;
+  /** Bytes the video SourceBuffer may hold ahead of the playhead; the rest of the planner's video budget is the reserve. */
+  private mseVideoCap = 0;
+  private reserveBytes = 0;
   private recovery: InstanceType<MmeCore["Recovery"]>;
   private video: HTMLVideoElement | null = null;
   private lanes: Lane[] = [];
@@ -164,6 +182,16 @@ export class MmeSession implements EngineSession {
     // hard byte caps for the video and audio SourceBuffers, the reader cache, and the time window.
     this.budget = core.MemoryBudget.for_device(deviceClass(), deviceMemory(), bufferScale(this.prefs));
     if (this.prefs.bufferSeconds) this.budget.max_ahead = Math.max(this.budget.min_ahead, this.prefs.bufferSeconds);
+    // The SourceBuffer cap is ~150 MB in Chrome: 15–20 s of a 4K remux, too little to ride out a slow patch on the
+    // network. Desktops keep a reserve in memory on top (video only), so the planner aims for the cap plus the
+    // reserve while the browser is only ever given what it accepts.
+    this.mseVideoCap = this.budget.video_bytes;
+    this.reserveBytes = videoReserve(deviceClass(), deviceMemory(), bufferScale(this.prefs));
+    this.budget.video_bytes += this.reserveBytes;
+    // Both lanes read the same file and Matroska is read a whole cluster at a time, video and audio together: once
+    // the lanes are further apart than the reader's cache holds, every byte is downloaded twice (a 4K remux at
+    // ~50 Mbit/s became ~100). A larger cache where memory allows, and the lanes kept within it (onTick).
+    if (this.reserveBytes) this.budget.cache_bytes = Math.max(this.budget.cache_bytes, 128 * 1048576);
     this.planner = core.BufferPlanner.from_budget(this.budget);
     this.recovery = new core.Recovery();
     this.worker = takeWorker();
@@ -390,18 +418,12 @@ export class MmeSession implements EngineSession {
         l.queued += data.byteLength;
         l.until = m.until;
         l.lastChunkAt = performance.now();
-        l.chain = l.chain
-          .then(async () => {
-            if (gen !== l.gen || this.dead) return;
-            await this.append(l, gen, data);
-            l.chunks.push({ until: m.until, bytes: data.byteLength });
-            l.maxChunk = Math.max(l.maxChunk, data.byteLength);
-          })
-          .finally(() => {
-            l.queued -= data.byteLength;
-            if (gen === l.gen) this.post({ t: "ack", lane: l.kind, gen, bytes: data.byteLength });
-          })
-          .catch((e) => this.recover(l, e));
+        if (this.reserveBytes && l.kind === "video") {
+          // Into the reserve; acknowledged now so the worker's in-flight window isn't held up by it.
+          l.held.push({ data, until: m.until, gen });
+          this.post({ t: "ack", lane: l.kind, gen, bytes: data.byteLength });
+          this.pump(l);
+        } else this.feed(l, gen, data, m.until, true);
         if (l.until - l.obsUntil >= 2 && l.obsUntil > 0) {
           this.planner.observe(l.index, l.appended + l.queued - l.obsBytes, l.until - l.obsUntil);
           l.obsBytes = l.appended + l.queued;
@@ -414,7 +436,8 @@ export class MmeSession implements EngineSession {
       }
       case "done": {
         const gen = l.gen;
-        l.chain = l.chain.then(() => {
+        // Reserve fragments first: the end of the run is only reached once everything is in the SourceBuffer.
+        const finish = () => (l.chain = l.chain.then(() => {
           if (gen !== l.gen) return;
           // A lane that stops well before the end (the reader gave up, a truncated response) must not end the
           // stream: endOfStream() would shrink the duration to what's buffered, the player would save the title as
@@ -434,7 +457,9 @@ export class MmeSession implements EngineSession {
               /* a seek reopened it */
             }
           }
-        });
+        }));
+        if (l.held.length) l.drained = finish;
+        else finish();
         break;
       }
       case "error":
@@ -525,6 +550,19 @@ export class MmeSession implements EngineSession {
     const pausedSecs = this.pausedSince ? (now - this.pausedSince) / 1000 : 0;
     const [vl, al] = [this.laneOf("video"), this.laneOf("audio")];
     const t = v.currentTime;
+    for (const l of this.lanes) if (l.held.length) this.pump(l);
+    // Every lane done but the stream not ended: the last lane finished while the other buffer was busy (a trim behind
+    // the playhead). Without endOfStream() playback stops a frame short of the end and "ended" never fires.
+    if (this.lanes.every((l) => l.done) && this.mse.readyState === "open" && !this.lanes.some((l) => l.sb?.updating) && !v.seeking) {
+      try {
+        this.mse.endOfStream();
+      } catch {
+        /* reopened by a seek */
+      }
+    }
+    // How far the lanes may drift apart (the audio lane twice this): within the reader's cache at the video bitrate.
+    const vrate = this.planner.rate(0);
+    if (vrate > 0) this.planner.set_max_skew(Math.min(30, (this.budget.cache_bytes * 0.35) / vrate));
     for (const l of this.lanes) {
       if (l.done) continue;
       const other = l === vl ? al : vl;
@@ -638,6 +676,50 @@ export class MmeSession implements EngineSession {
     l.chunks = l.chunks.filter((c) => c.until <= at);
     this.planner.on_seek();
     this.startLane(l, at);
+  }
+
+  /** Hand a fragment to the SourceBuffer (in order, after anything already on its way). */
+  private feed(l: Lane, gen: number, data: Uint8Array, until: number, ack: boolean) {
+    l.appending += data.byteLength;
+    l.chain = l.chain
+      .then(async () => {
+        if (gen !== l.gen || this.dead) return;
+        await this.append(l, gen, data);
+        l.chunks.push({ until, bytes: data.byteLength });
+        l.maxChunk = Math.max(l.maxChunk, data.byteLength);
+      })
+      .finally(() => {
+        l.queued -= data.byteLength;
+        l.appending -= data.byteLength;
+        if (ack && gen === l.gen) this.post({ t: "ack", lane: l.kind, gen, bytes: data.byteLength });
+        if (l.held.length) this.pump(l);
+      })
+      .catch((e) => this.recover(l, e));
+  }
+
+  /** Move reserve fragments to the SourceBuffer while it has room ahead of the playhead. */
+  private pump(l: Lane) {
+    const t = this.video?.currentTime ?? 0;
+    let ahead = l.chunks.reduce((n, c) => (c.until > t ? n + c.bytes : n), 0) + l.appending;
+    const cap = this.mseVideoCap * this.planner.squeeze(l.index);
+    while (l.held.length) {
+      const h = l.held[0];
+      if (h.gen !== l.gen) {
+        l.held.shift();
+        l.queued -= h.data.byteLength;
+        continue;
+      }
+      // Always something on its way when the buffer is nearly empty, whatever the fragment size.
+      if (ahead > 0 && ahead + h.data.byteLength > cap) break;
+      l.held.shift();
+      ahead += h.data.byteLength;
+      this.feed(l, h.gen, h.data, h.until, false);
+    }
+    if (!l.held.length && l.drained) {
+      const f = l.drained;
+      l.drained = null;
+      f();
+    }
   }
 
   /** Seconds buffered anywhere after the playhead on this lane (holes don't stop the count). */
@@ -760,6 +842,9 @@ export class MmeSession implements EngineSession {
 
   private startLane(l: Lane, start: number) {
     l.gen = ++genCounter;
+    for (const h of l.held) l.queued -= h.data.byteLength; // the reserve belongs to the old run
+    l.held = [];
+    l.drained = null;
     l.runFrom = -1;
     l.running = true;
     l.lastChunkAt = performance.now();
@@ -903,6 +988,7 @@ export class MmeSession implements EngineSession {
         running: l.running,
         speed: this.planner.speed(l.index),
         bytesAheadMB: (l.chunks.reduce((n, c) => (c.until > t ? n + c.bytes : n), 0) + l.queued) / MB,
+        reserveMB: l.held.reduce((n, h) => n + h.data.byteLength, 0) / MB,
         capMB: this.planner.cap(l.index) / MB,
       })),
       recoveries: this.recoveries,
@@ -912,7 +998,7 @@ export class MmeSession implements EngineSession {
       video: { width: this.info.width, height: this.info.height, fps: this.info.fps, hdr: this.info.hdr },
       decode: this.decode,
       workerMs: this.info.workerMs,
-      budget: { videoMB: this.budget.video_bytes / MB, audioMB: this.budget.audio_bytes / MB, readCacheMB: this.budget.cache_bytes / MB, minAhead: this.budget.min_ahead, maxAhead: this.budget.max_ahead },
+      budget: { videoMB: this.mseVideoCap / MB, reserveMB: this.reserveBytes / MB, audioMB: this.budget.audio_bytes / MB, readCacheMB: this.budget.cache_bytes / MB, minAhead: this.budget.min_ahead, maxAhead: this.budget.max_ahead },
       network: { measuredMbps: this.netBps ? this.netBps / 1e6 : null, headroom: headroom || null, readCachedMB: this.readCacheBytes / MB },
       audioMix: this.audioLayout,
       openPhases: this.openPhases,

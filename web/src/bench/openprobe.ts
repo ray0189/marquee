@@ -58,8 +58,13 @@ Worker.prototype.postMessage = function (this: Worker, m: unknown, ...rest: unkn
     seeks[target] = Math.round(performance.now() - t1);
     await new Promise((r) => setTimeout(r, 1000));
   }
+  // &hold=<s>: keep playing that long before reporting (buffering and download volume over time).
+  const hold = Number(q.get("hold") ?? 0);
+  const fromT = v.currentTime;
+  if (hold > 0) await new Promise((r) => setTimeout(r, hold * 1000));
+  const played = +(v.currentTime - fromT).toFixed(1);
   const st = s.stats?.() as { openPhases?: Record<string, number>; audioMix?: unknown } | undefined;
-  const res = { ok, open, firstFrame: first, at, seeks, videoStarts: starts, phases: st?.openPhases, audioMix: st?.audioMix, video: (st as { video?: unknown } | undefined)?.video, audio: s.audios.map((a) => `${a.codec}${a.copy ? "" : "→" + a.out}`) };
+  const res = { ok, open, firstFrame: first, at, seeks, played, videoStarts: starts, phases: st?.openPhases, audioMix: st?.audioMix, video: (st as { video?: unknown } | undefined)?.video, audio: s.audios.map((a) => `${a.codec}${a.copy ? "" : "→" + a.out}`), lanes: (st as { lanes?: unknown } | undefined)?.lanes, budget: (st as { budget?: unknown } | undefined)?.budget };
   (window as unknown as { __res: unknown }).__res = res;
   out.textContent = JSON.stringify(res, null, 1);
   s.destroy();
