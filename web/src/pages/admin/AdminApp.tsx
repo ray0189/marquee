@@ -719,6 +719,8 @@ export default function AdminApp() {
         {tab === "monitor" && <MonitorTab />}
         {tab === "cloudflare" && <CloudflareTab />}
         {tab === "providers" && <ProvidersTab />}
+        {tab === "backup" && <BackupTab />}
+        {tab === "migration" && <MigrationTab />}
       </main>
     </div>
   );
