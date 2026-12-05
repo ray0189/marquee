@@ -51,3 +51,63 @@ API contract (all under `/api/admin/backup`, admin auth)
 Shared files touched: `db.py` (application_name connect arg; import ops_models), `main.py` (router include),
 `worker.py` (backup_loop), `routes/admin.py` (removed PR #2 export route), `AdminApp.tsx` (import + tab),
 `tests/conftest.py` (MARQUEE_DATA_DIR temp dir), `README.md`, `api/docker-entrypoint.sh`.
+
+## Phase 10 — status: done (tests below); PostgreSQL/Docker/Cloudflare not exercised (no Docker)
+
+Decisions
+- **Pull-based handover**: only the source opens connections (source → destination admin API), so a NAS behind
+  NAT can migrate to a VPS. The destination publishes a signed handover envelope in its status; the source fetches
+  it, validates (prior approval, single-use 24 h token, package hash, fingerprint hash, destination instance + key
+  fingerprint, nonce, timestamp, HMAC d2s), deactivates, and POSTs a signed ack (resent until received). The
+  destination activates only on a valid ack.
+- Pairing: 100-bit code, HKDF → lookup + proofs; X25519 (`cryptography`) → K → per-direction MAC keys, AES-GCM enc
+  key, package key. Peer requests: ts (±300 s) + nonce (persisted `migration_nonces`) + HMAC; responses signed.
+- Migration key material sealed with `/data/instance_key` (localdata.seal_local), not the session secret, so the
+  destination can still read it after the restore replaced its secret.
+- Package = Phase 9 backup format with a raw key; destination stages it via `restore.stage` (recovery key from the
+  recovery password entered at "Receive a migration"); applied by the Phase 9 offline helper on restart.
+- Verification: per-table count + sha256 of canonical rows (audit_log only up to the snapshot's max id), signing
+  secret fingerprint, invite tokens decrypt to their hashes, provider keys readable, Redis ping, disk.
+- `maintenance.py`: modes normal/frozen/standby/deactivated in `app_state` + `/data/maintenance.json` (deactivated
+  wins if either says so) + Redis/in-process cache; ASGI middleware (registered in main.py) returns 503
+  `{code: MAINTENANCE, mode, message}`; admin GETs and `/api/admin/{backup,migration}` stay allowed; worker loops
+  pause; `/api/health` now also returns `mode` and a 16-hex `instance` (status stays 200: compose healthcheck and
+  deploy.sh unchanged).
+- CLI: `python -m app.cli mode`, `python -m app.cli reactivate --i-understand`.
+- `config.py`: secret file path follows `MARQUEE_DATA_DIR` (default unchanged `/data/session_secret`).
+- Cloudflare: no API calls. Replica behaviour per
+  https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-availability/deploy-replicas/
+  ("Traffic will be sent to all cloudflared processes associated with the tunnel"). Service token headers per
+  https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/ (`CF-Access-Client-Id`, `CF-Access-Client-Secret`).
+
+API contract
+- Admin (`/api/admin/migration`): `GET ""`, `POST /destination/start {recovery_password}` → `{id, code, expires_at}`,
+  `POST /source/pair {dest_url, code, cf_access_client_id?, cf_access_client_secret?}`,
+  `POST /{id}/freeze {confirm:"FREEZE", approve_handover}`, `POST /{id}/approve`, `POST /{id}/sync`,
+  `POST /{id}/handover` (destination), `POST /{id}/check-public` (destination), `POST /{id}/cancel`.
+- Peer (`/api/admin/migration/peer`, destination only): `POST /pair`, `GET /{id}/status`, `POST /{id}/begin`,
+  `PUT /{id}/chunk?offset=`, `POST /{id}/complete`, `POST /{id}/approval`, `POST /{id}/ack`, `POST /{id}/cancel`.
+- Viewer API in a migration mode: HTTP 503 `{"detail": {"code": "MAINTENANCE", "mode", "message"}}` (frontend
+  shows the message via the existing ApiError path; a dedicated viewer screen is not built).
+
+## Test results (2026-12-05, M1, Python 3.12 venv)
+- `cd api && ~/marquee-next/api/.venv/bin/pytest -q` → **81 passed, 1 skipped** (baseline before Phases 9/10: 49 passed, 1 skipped)
+- `tests/test_backup.py` 21 passed; `tests/test_migration.py` 9 passed (end-to-end uses a second Marquee process,
+  `tests/peer_server.py`, on 127.0.0.1).
+- `cd web && npm run build` → builds (pre-existing >900 kB chunk warning only).
+- Manual UI check in the Browser pane against a local API (SQLite + fakeredis): Backup tab create → list →
+  Restore… → Check backup (preview) → stage (banner with restart instructions) → cancel; Migration tab start screen
+  → Receive a migration (pairing code shown) → cancel. Found and fixed: pairing code disappeared when the card
+  re-rendered; table cell spacing.
+
+## Known limitations / not done
+- Not run on PostgreSQL / in Docker (daemon unavailable): advisory lock, `pg_stat_activity` check, `LOCK TABLE`,
+  sequence reset, entrypoint hook, NAS mount permissions, real S3/R2/B2. PG statements are unit-checked with a stand-in.
+- Viewer frontend has no dedicated "server moving" screen; it shows the 503 message through existing error paths.
+- Package and backups are built in one pass in the event loop of the process making them (API for manual backups,
+  worker for scheduled/migration); very large databases would block that process while it runs.
+- The handover token travels inside the signed status response in clear (useless without the MAC key); the
+  token delivery itself is AES-GCM encrypted.
+- `SCHEMA_VERSION` must be bumped by any agent that adds a column to a backed-up table (see version.py);
+  new tables are only backed up once added to `backup_data.TABLES`.
+- Admin auth failures still write audit rows on a deactivated source (local audit only).

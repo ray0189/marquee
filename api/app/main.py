@@ -11,7 +11,8 @@ from .security import COOKIE, MAX_AGE, is_https
 from . import logsafe
 
 logsafe.install()
-from .routes import admin, backup, setup, watch
+from .routes import admin, backup, migration as migration_routes, setup, watch
+from . import maintenance
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -41,12 +42,17 @@ app.include_router(watch.router, prefix="/api")
 app.include_router(setup.router, prefix="/api/admin/setup")
 app.include_router(admin.router, prefix="/api/admin")
 app.include_router(backup.router, prefix="/api/admin/backup")
+app.include_router(migration_routes.peer_router, prefix="/api/admin/migration/peer")
+app.include_router(migration_routes.admin_router, prefix="/api/admin/migration")
+# Migration modes (frozen / standby / deactivated) refuse viewer traffic and admin writes with a clear 503.
+app.middleware("http")(maintenance.middleware)
 
 
 @app.get("/api/health")
 async def health():
     await redis.ping()
-    return {"ok": True}
+    # mode + instance let a migration check that the public address reaches the new server, not the old one.
+    return {"ok": True, **await maintenance.health_info()}
 
 
 @app.middleware("http")

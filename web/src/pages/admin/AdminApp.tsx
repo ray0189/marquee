@@ -1,11 +1,12 @@
-import { Activity, Copy, DatabaseBackup, KeyRound, Link2, LogOut, RefreshCw, Rss, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Activity, ArrowRightLeft, Copy, DatabaseBackup, KeyRound, Link2, LogOut, RefreshCw, Rss, SlidersHorizontal, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ApiError, admin, adminSend, adminToken, post } from "../../api";
 import { Wordmark } from "../../components/Logo";
 import BackupTab from "./BackupTab";
+import MigrationTab from "./MigrationTab";
 
-type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "backup";
+type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "backup" | "migration";
 const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "links", label: "Invite links", icon: Link2 },
@@ -13,6 +14,7 @@ const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "quality", label: "Quality", icon: SlidersHorizontal },
   { id: "keys", label: "Keys", icon: KeyRound },
   { id: "backup", label: "Backup & Restore", icon: DatabaseBackup },
+  { id: "migration", label: "Migration", icon: ArrowRightLeft },
 ];
 
 interface Status {
@@ -709,6 +711,7 @@ export default function AdminApp() {
         {tab === "quality" && <QualityTab />}
         {tab === "keys" && <Keys />}
         {tab === "backup" && <BackupTab />}
+        {tab === "migration" && <MigrationTab />}
       </main>
     </div>
   );

@@ -15,6 +15,9 @@ log = logging.getLogger("marquee.worker")
 
 async def library_loop() -> None:
     while True:
+        if await _paused():
+            await asyncio.sleep(30)
+            continue
         try:
             res = await library.sync()
             log.info("library sync: %s", res)
@@ -55,6 +58,9 @@ async def ingest() -> None:
 
 async def ingest_loop() -> None:
     while True:
+        if await _paused():
+            await asyncio.sleep(30)
+            continue
         try:
             if await search.ensure_index():
                 last = await redis.get("search:last_ingest")
@@ -74,6 +80,9 @@ async def backup_loop() -> None:
     from . import backup_service
 
     while True:
+        if await _paused():
+            await asyncio.sleep(30)
+            continue
         try:
             run = await backup_service.scheduled_tick()
             if run:
@@ -83,9 +92,31 @@ async def backup_loop() -> None:
         await asyncio.sleep(60)
 
 
+async def _paused() -> bool:
+    """Frozen, standby or deactivated (migration): background jobs stop writing. Checked before every run."""
+    from . import maintenance
+
+    try:
+        return await maintenance.worker_paused()
+    except Exception:  # noqa: BLE001  (database briefly away: the jobs below fail and retry on their own)
+        return False
+
+
+async def migration_loop() -> None:
+    """Drives the source side of a migration (transfer, handover, acknowledgements). Runs in every mode."""
+    from . import migration
+
+    while True:
+        try:
+            await migration.tick_all()
+        except Exception:  # noqa: BLE001
+            log.exception("migration step failed")
+        await asyncio.sleep(5)
+
+
 async def main() -> None:
     await init_db()
-    await asyncio.gather(library_loop(), ingest_loop(), backup_loop())
+    await asyncio.gather(library_loop(), ingest_loop(), backup_loop(), migration_loop())
 
 
 if __name__ == "__main__":
