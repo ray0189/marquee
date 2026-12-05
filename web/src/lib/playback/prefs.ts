@@ -10,6 +10,7 @@
  */
 import { useSyncExternalStore } from "react";
 import { setMme } from "@marquee/mme/flags";
+import { setPreferences as setEnginePrefs, type MmePreferences } from "@marquee/mme/preferences";
 import { SERVER_DEFAULTS, type DevicePrefs, type EngineChoice, type PlaybackDefaults } from "./contracts";
 
 export const PREFS_KEY = "mq_player_prefs";
@@ -170,8 +171,29 @@ function ensure(): DevicePrefs {
     overrides = r.prefs;
     readOnly = r.newer;
     current = resolvePrefs(defaults, overrides);
+    syncEngine(current);
   }
   return current;
+}
+
+/** The player's advanced settings, in the MME SDK's own preference model (which the engine reads). */
+export function toEnginePrefs(p: DevicePrefs): Partial<MmePreferences> {
+  return {
+    buffering: p.buffering === "conservative" ? "data-saver" : p.buffering === "aggressive" ? "long" : "auto",
+    bufferSeconds: p.bufferSeconds > 0 ? p.bufferSeconds : null,
+    hardwareAcceleration: p.hardwareAcceleration === "prefer" ? "prefer-hardware" : p.hardwareAcceleration === "avoid" ? "prefer-software" : "auto",
+    softwareDecode: p.softwareDecoding ? "always" : "auto",
+    hdrToSdr: p.hdrToSdr === "prefer_sdr" ? "always" : p.hdrToSdr === "never" ? "never" : "auto",
+    downmix: "auto", // both player choices ("auto", "stereo") mean the BS.775 stereo mix with clipping protection
+  };
+}
+
+function syncEngine(p: DevicePrefs): void {
+  try {
+    setEnginePrefs(toEnginePrefs(p));
+  } catch {
+    /* storage unavailable: the engine keeps its defaults */
+  }
 }
 const emit = () => listeners.forEach((l) => l());
 
@@ -183,6 +205,7 @@ export function setPrefs(patch: Partial<DevicePrefs>): void {
   current = resolvePrefs(defaults, overrides);
   if (!readOnly) writeOverrides(overrides);
   if (patch.engine) applyEngine(patch.engine);
+  syncEngine(current);
   emit();
 }
 
@@ -219,6 +242,11 @@ export function usePrefs(): DevicePrefs {
  * REWIRE: replace with the SDK's typed preference setter once it exists.
  */
 export function applyEngine(choice: EngineChoice): void {
+  try {
+    setEnginePrefs({ engine: choice });
+  } catch {
+    /* storage unavailable */
+  }
   if (choice === "mme") setMme(true);
   else if (choice === "legacy") setMme(false);
   else if (defaults.default_engine !== "auto") setMme(defaults.default_engine === "mme");

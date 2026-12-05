@@ -19,7 +19,7 @@ import { remuxSupported } from "../remux";
 import { capFor } from "./quality";
 import { SERVER_DEFAULTS, type CapabilityProfile, type DevicePrefs, type FailureReport, type PlanRequest, type PlanResponse, type PlaybackDefaults } from "./contracts";
 import { mmeEnabled } from "@marquee/mme/flags";
-import { getEngineCaps, type EngineCaps } from "@marquee/mme/capabilities";
+import { getCapabilityProfile, getEngineCaps, type CapabilityProfile as SdkProfile, type EngineCaps } from "@marquee/mme/capabilities";
 
 type Feature = "defaults" | "plan" | "failure" | "refresh";
 const missing = new Set<Feature>();
@@ -59,7 +59,11 @@ export function primeCapabilities(): void {
   void getEngineCaps()
     .then((c) => (engineCaps = c))
     .catch(() => undefined);
+  void getCapabilityProfile()
+    .then((p) => (sdkProfile = p))
+    .catch(() => undefined);
 }
+let sdkProfile: SdkProfile | null = null;
 
 /** What this device can do plus the viewer's playback preferences. REWIRE: the MME SDK's capability profile. */
 export function capabilityProfile(prefs: DevicePrefs): CapabilityProfile {
@@ -95,6 +99,9 @@ export function capabilityProfile(prefs: DevicePrefs): CapabilityProfile {
 /** The compact device profile the back end ranks with (api/app/smart.py DeviceProfile; unknown keys ignored). */
 export function deviceProfile(c: CapabilityProfile): Record<string, unknown> {
   const nav = navigator as Navigator & { connection?: { downlink?: number } };
+  const engine = c.engine ? (c.engine.mme ? "mme" : "legacy") : "auto";
+  // The MME SDK's measured profile (MediaCapabilities, WebCodecs, MSE probes) when it's ready; same field names.
+  if (sdkProfile) return { ...(sdkProfile as unknown as Record<string, unknown>), engine };
   return {
     maxRes: c.video.maxRes,
     hdr: c.video.hdr,
