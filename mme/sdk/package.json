@@ -1,6 +1,6 @@
 {
   "name": "@marquee/mme",
-  "version": "0.1.0-alpha.2",
+  "version": "0.2.0-alpha.2",
   "description": "Marquee Media Engine: framework-independent browser media engine (MSE hardware path, WebCodecs, WASM software decoders, WebGPU rendering, subtitles).",
   "license": "MIT",
   "private": true,

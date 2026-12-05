@@ -143,7 +143,22 @@ Verified:
   centre channel comes out equally in left and right on the converted paths (dialogue preserved).
 - Correction: `opentelemetry-api` 1.46.0 broke every request; 1.46.1 (released since) works. Pin narrowed to `!=1.46.0`.
 
+- **Upgrade from `main` (a198707) with existing data** (PostgreSQL, same volumes, `docker compose up --build`): an
+  old-format session, its device, the invite link, watch history and the admin password all keep working; new
+  columns (`devices.prev_session_hash`, `rotated_at`) and `audit_log` created; a new device can still join; no
+  errors in the API log.
+- **Backup & Restore on PostgreSQL, two isolated stacks** (`mqnext` → `mqnext2`): encrypted backup downloaded from A,
+  uploaded to a fresh B; wrong password refused; inspect + stage; applied at boot with a safety backup. On B: A's
+  device session, history, invite link and admin password work (signing secret restored); B's own password is gone.
+  In-place restore on B also rolls back changes made after the backup.
+  - Found and fixed: `docker compose restart api worker` raced the old worker's DB connection, so the restore was
+    refused (safely). Boot now waits up to 30 s for other processes to disconnect.
+- **Migration A → B over the admin port**: pair (code), freeze (viewers get 503 "moving", writes refused), resumable
+  transfer, restart B → verified (per-table counts + sha256 equal, secret identical, invite link decrypts, Redis, disk),
+  handover → A `deactivated` (viewers told it moved), B serving the same sessions, link and latest history.
+  Not tested: "Check public address" (needs a real domain), Cloudflare Access service token.
+- Version strings: the alpha was tagged `v0.2.0-alpha.1` while the code still said `0.1.0-alpha.2`; now `0.2.0-alpha.2`.
+
 Not yet done / not verified:
-- Upgrade test from the current `main` release with existing data (in progress when the alpha was cut).
-- Backup/restore and migration on real PostgreSQL in Docker; real provider accounts; Safari/Firefox; mobile devices.
+- Real provider accounts; Safari/Firefox; mobile devices.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

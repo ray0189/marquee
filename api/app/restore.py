@@ -284,6 +284,9 @@ def _done(rid: str, ok: bool, detail: str) -> None:
                {"id": rid, "ok": ok, "detail": detail, "at": datetime.now(timezone.utc).isoformat()})
 
 
+BOOT_WAIT_S = 30
+
+
 async def apply(wait_s: float = 0) -> int:
     """Apply the staged restore if there is one. Exit codes: 0 done/nothing, 3 refused (app still running),
     1 failed (old data and secret kept)."""
@@ -443,7 +446,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "boot":
         if not pending_path().exists() and not journal_path().exists():
             return 0
-        rc = asyncio.run(apply(wait_s=0))
+        # A plain `docker compose restart` stops the old worker in parallel with this check: give it time to go.
+        rc = asyncio.run(apply(wait_s=BOOT_WAIT_S))
         return 0 if rc in (EXIT_OK, EXIT_BUSY) else rc  # the app starts either way; the panel shows the reason
     return asyncio.run(apply(wait_s=args.wait))
 

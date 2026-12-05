@@ -8,5 +8,5 @@ A backup restores into this version when its schema_version <= SCHEMA_VERSION (n
 are left empty); a backup from a newer schema is refused.
 """
 
-APP_VERSION = "0.1.0-alpha.2"
+APP_VERSION = "0.2.0-alpha.2"
 SCHEMA_VERSION = 2

@@ -123,8 +123,9 @@ A restore never replaces data, or the signing secret, while the API or worker is
 
    Before uvicorn starts, the api container's entrypoint runs `python -m app.restore boot`, which:
    - takes a PostgreSQL advisory lock (the worker container, starting later, waits) and refuses if any other
-     Marquee process is still connected to the database (so a restart of only the api while the worker keeps
-     running does nothing: the panel shows the reason and the app starts as before);
+     Marquee process is still connected to the database after 30 s (so `docker compose restart api worker` works,
+     but a restart of only the api while the worker keeps running does nothing: the panel shows the reason and the
+     app starts as before);
    - re-checks the staged file's sha256;
    - writes a **safety backup** of the current data (`…-pre-restore-….mqbk`, same password). If that fails, nothing
      is restored;
