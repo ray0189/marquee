@@ -211,8 +211,9 @@ async function startAudio(gen: number, at: number, index: number, copy: boolean,
   } as never);
   trace(`audio conversion ready gen=${gen}`);
   if (!conversion.isValid) throw new Error("unsupported: audio conversion not possible in this browser");
-  if (!alive("audio", gen)) return void conversion.cancel().catch(() => undefined);
-  lanes.audio.stop = () => conversion.cancel().catch(() => undefined);
+  if (!alive("audio", gen)) return void conversion.cancel().catch(() => undefined).finally(() => process?.dispose());
+  // the mixer holds a small WASM object: free it with the lane
+  lanes.audio.stop = () => conversion.cancel().catch(() => undefined).finally(() => process?.dispose());
   let step = 2;
   let rel = 0;
   for (;;) {
@@ -225,6 +226,7 @@ async function startAudio(gen: number, at: number, index: number, copy: boolean,
     step = Math.min(20, step * 2);
     if ((conversion as unknown as { state: string }).state === "done" || rel > duration - at + 30) break;
   }
+  process?.dispose();
   if (!alive("audio", gen)) return;
   post({ t: "done", lane: "audio", gen });
 }

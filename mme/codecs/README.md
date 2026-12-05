@@ -20,3 +20,17 @@ change to upstream libav.js:
 
 FFmpeg is configured LGPL-only (no `--enable-gpl`, no `--enable-nonfree`). Licence texts and the written offer for
 the corresponding source are in `mme/sdk/THIRD_PARTY_LICENSES.md`.
+
+## Build changes needed (documented in Phase 5, not built: Emscripten/FFmpeg rebuilds are too heavy for the dev Mac)
+
+- **Expose `AVStream_disposition`** in libav.js (`funcs.json` accessor): the SDK already calls it when present, which
+  would give the container's *forced* / *default* / *hearing impaired* subtitle flags and skip cover-art streams
+  reliably.
+- **Decoder options at open** (`ff_init_decoder` with an `AVDictionary`): needed for FFmpeg's `lowres` (half/quarter
+  resolution decode of MPEG-2/MPEG-4/MJPEG), the one governor step that cuts decode cost itself; `skip_loop_filter`
+  already works after open through `av_opt_set`.
+- **Copy `sample_aspect_ratio` in codec parameters** (extend `libav.js-mme.patch` like `field_order`): lets the
+  WebCodecs decode path size anamorphic output without opening an FFmpeg decoder.
+- **`ch_layout` mask high word** in copied frames (`channel_layouthi`) for layouts with wide / surround-direct
+  channels (bits ≥ 32). Rare in films.
+- Optional: `yadif`/`bwdif` (libavfilter) for interlaced DVD/broadcast sources.
