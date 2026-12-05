@@ -68,16 +68,16 @@ Efficiency / bugs
 | Phase | Status | Commit(s) | Notes |
 |---|---|---|---|
 | 1 Baseline, bugs, security, config | **done** | see git log "Phase 1" | 49 API tests pass; CSP not yet verified in a real browser (Phase 11) |
-| 2 Provider interface + TorBox adapter | not started | | |
-| 3 Other provider adapters | not started | | |
-| 4 Smart playback + recovery | not started | | |
-| 5 MME buffering/audio/video | not started | | |
+| 2 Provider interface + TorBox adapter | **merged** (wt/providers) | 34b80c9 | TorBox behaviour pinned by test |
+| 3 Other provider adapters | **merged** | 34b80c9 | mocked APIs only; see docs/PROVIDERS.md |
+| 4 Smart playback + recovery | **merged** (backend + player) | | not tested against a real provider |
+| 5 MME buffering/audio/video | **merged** (wt/mme) | c304f6c | Rust 60, SDK 23 tests; centre-channel fix verified in Chrome under prod CSP |
 | 6 Unified player settings | **merged** (wt/player) | d151940 | 42 vitest tests; not browser-verified yet; see docs/progress/player-ui.md |
 | 7 Advanced admin + monitoring | **merged** (wt/admin) | merge commit | API 81 passed; see docs/progress/admin-cloudflare.md |
 | 8 Cloudflare | **merged** (wt/admin) | merge commit | mocked HTTP only; 2 API details unverified (see progress file) |
-| 9 Backup & restore | not started | | reuse PR #2 |
-| 10 Migration + handover | not started | | |
-| 11 Tests, docs, release prep | not started | | |
+| 9 Backup & restore | **merged** (wt/backup) | 7cece0f | PR #2 cherry-picked; not yet run on PostgreSQL in Docker |
+| 10 Migration + handover | **merged** | 7cece0f | two-process e2e test; not yet run between two Docker installs |
+| 11 Tests, docs, release prep | **in progress** | | see section 9 |
 
 ## 5. Phase 1 checklist
 
@@ -131,3 +131,19 @@ for the final pass once parallel work has merged (shared node_modules).
 ## 8. Next action
 
 Wait for stream results; merge each; then player UI stream; then Phase 11.
+
+## 9. Phase 11 status (2026-12-05)
+
+Verified:
+- API 150 passed / 1 skipped; web vitest 44; MME SDK 23; Rust core 60; `npm run build` OK; `npm audit --omit=dev` 0 (react-router 7.18.7); `pip-audit` clean.
+- Merged stack built and run in Docker (isolated project `mqnext`): health OK, CSP/COOP/HSTS served, admin API 404 on the watch port,
+  admin port bound to 127.0.0.1, hashed assets `immutable` + Brotli, `.wasm` served as `application/wasm`.
+- Chrome (built-in browser) under the exact production CSP: no CSP violations; WASM core + libav compile; module/blob workers run;
+  `eval` blocked. Native, legacy remux and MME played a synthetic H.264 + AC-3 5.1 file; a 1 kHz tone placed only in the
+  centre channel comes out equally in left and right on the converted paths (dialogue preserved).
+- Correction: `opentelemetry-api` 1.46.0 broke every request; 1.46.1 (released since) works. Pin narrowed to `!=1.46.0`.
+
+Not yet done / not verified:
+- Upgrade test from the current `main` release with existing data (in progress when the alpha was cut).
+- Backup/restore and migration on real PostgreSQL in Docker; real provider accounts; Safari/Firefox; mobile devices.
+- Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.
