@@ -1,6 +1,6 @@
 import { isHLSProvider, isVideoProvider, MediaPlayer, MediaProvider, Track, type MediaPlayerInstance, type PlayerSrc } from "@vidstack/react";
 import "@vidstack/react/player/styles/default/theme.css";
-import { AlertTriangle, ArrowLeft, Loader2, SkipForward, VolumeX, X, Zap } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Info, ListVideo, Loader2, SkipForward, VolumeX, X, Zap } from "lucide-react";
 import type { AudioTrack as VAudioTrack } from "@vidstack/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, img, post, sessionHeaders, withSession } from "../api";
@@ -12,6 +12,14 @@ import { HlsWarmer } from "../lib/hlsWarm";
 import { planFile, type Plan, type Stage } from "../lib/plan";
 import { audioScore, remuxSupported, warmRemux } from "../lib/remux";
 import { diagnostics, installDiagnostics } from "@marquee/mme/diagnostics";
+import { classify, STALL_ACT_S, type Signal } from "../lib/playback/classify";
+import type { ErrorClass, RecoveryStep } from "../lib/playback/contracts";
+import { collect, frameCounts } from "../lib/playback/diagnostics";
+import { cutOf, mapPosition } from "../lib/playback/position";
+import { getPrefs, setPrefs, usePrefs } from "../lib/playback/prefs";
+import { refreshPlay, reportFailure } from "../lib/playback/playbackClient";
+import type { LadderCtx, RecoveryLadder } from "../lib/playback/recovery";
+import type { SourcesApi } from "./PlayerSettings";
 import type { EngineSession } from "@marquee/mme/types";
 import { MME_VERSION, mmeEnabled } from "@marquee/mme/flags";
 import { useMmeSubtitle } from "../lib/useMmeSubtitle";
@@ -37,16 +45,35 @@ interface Props {
   onFail: (message: string) => void;
   onBack: () => void;
   actions?: React.ReactNode;
+  /** Release title of the current source (for spotting a different cut when switching). */
+  sourceTitle?: string | null;
+  /** Recovery state for this title/episode (kept across sources by the watch page). */
+  ladder: RecoveryLadder;
+  /** Is there another source to switch to automatically (any / strictly lower resolution)? */
+  canSwitch: { next: boolean; lower: boolean };
+  /** Switch source automatically; returns a short label of the new source, or null when there is none. */
+  onAutoSwitch: (kind: "source" | "quality", reason: string, currentRes: number | null) => string | null;
+  /** Manual source choice inside the settings menu. */
+  sources?: SourcesApi;
+  /** Current source is above the chosen quality: switch to one that matches (shown in the quality menu). */
+  onApplyQuality?: () => void;
 }
 
-const PREF_KEY = "mq_audio_lang_v2"; // v2: English default; older saved choices came from the device language
-const prefLang = () => {
-  try {
-    return localStorage.getItem(PREF_KEY) || "en"; // English unless the viewer picked another language themselves
-  } catch {
-    return "en";
-  }
+// The viewer's audio language (device preference, English unless they picked another; see lib/playback/prefs.ts).
+const prefLang = () => getPrefs().audioLanguage || "en";
+// Failures where playback is dead (vs. slow): when nothing is left to try, show the error and the source list.
+const DEAD: Signal["kind"][] = ["media", "engine", "http", "start_timeout"];
+const STEP_NOTE: Record<RecoveryStep, string> = {
+  recover: "",
+  reconnect: "Connection trouble. Reconnecting…",
+  refresh: "The link expired. Getting a fresh one…",
+  engine: "Trying another way to play this file…",
+  transcode: "Switching to a converted stream…",
+  source: "",
+  quality: "",
 };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+type Restart = { stage: Stage | null; fresh: boolean; engine?: "mme" | "legacy" };
 const fmtRuntime = (min: number) => (min >= 60 ? `${Math.floor(min / 60)}h ${Math.round(min % 60)}m` : `${Math.round(min)}m`);
 const lang2 = (v?: string) => (v || "").toLowerCase().slice(0, 2);
 const audioLabel = (a: AudioTrack, i: number) => a.title || a.name || (a.language ? a.language.toUpperCase() : `Track ${i + 1}`);
@@ -68,6 +95,37 @@ export function Player(p: Props) {
   const [showNext, setShowNext] = useState(false);
   const [switching, setSwitching] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null); // quiet, non-error message (automatic fixes)
+  const noticeT = useRef<number>();
+  const say = useCallback((m: string, ms = 4500) => {
+    setNotice(m);
+    window.clearTimeout(noticeT.current);
+    noticeT.current = window.setTimeout(() => setNotice(null), ms);
+  }, []);
+  const prefs = usePrefs();
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const props = useRef(p);
+  props.current = p;
+  const readyRef = useRef<PlayResult | null>(null);
+  const [restartGen, setRestartGen] = useState(0);
+  const restartReq = useRef<Restart | null>(null);
+  const triedLegacy = useRef(false);
+  const recovering = useRef(false);
+  const fixes = useRef<string[]>([]);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      window.clearTimeout(noticeT.current);
+    };
+  }, []);
+  const startedHash = useRef<string | null>(null);
+  const prevTitle = useRef<string | null>(null);
+  const lastDur = useRef<number | null>(null); // full length of the file that was playing (not a partial transcode)
+  const pendingMap = useRef<{ pos: number; fromDur: number | null; fromCut: string } | null>(null);
+  const healthyFrom = useRef(0);
   const [native, setNative] = useState<{ label: string; lang: string; selected: boolean }[]>([]);
   const [waited, setWaited] = useState(0);
   const [mismatch, setMismatch] = useState<string | null>(null);
@@ -104,6 +162,8 @@ export function Player(p: Props) {
   const tried = useRef<Set<Stage>>(new Set());
   const directRes = useRef<PlayResult | null>(null);
   const startedFor = useRef<string | null>(null);
+  readyRef.current = ready;
+  const videoEl = () => (player.current?.el?.querySelector("video") as HTMLVideoElement | null) ?? null;
 
   const playReq = useCallback(
     (mode: "direct" | "hls", audioIndex?: number | null) =>
@@ -136,7 +196,7 @@ export function Player(p: Props) {
           return null;
         }
         tried.current.add("remux");
-        session.onError = (e) => void fallbackRef.current("remux", (e as Error)?.message || String(e));
+        session.onError = (e) => problemRef.current({ kind: "engine", message: (e as Error)?.message || String(e) });
         remux.current = session;
         setRemuxAudios(session.audios.map((a) => ({ label: a.label, lang: a.lang, copy: a.copy })));
         setAudio(session.audioIndex);
@@ -153,9 +213,23 @@ export function Player(p: Props) {
   // Pick the method for THIS device, ask the server for a link, hand it to the player.
   useEffect(() => {
     if (p.waitForRelease) return;
-    const key = `${p.type}:${p.id}:${p.season}:${p.episode}:${p.hash}`;
+    const key = `${p.type}:${p.id}:${p.season}:${p.episode}:${p.hash}:${restartGen}`;
     if (startedFor.current === key) return;
-    if (startedFor.current !== null) resumeAt.current = placeNow(); // switching source mid-film
+    const newSource = startedHash.current !== p.hash;
+    if (startedFor.current !== null) resumeAt.current = placeNow(); // switching source (or restarting) mid-film
+    if (newSource && startedHash.current !== null && resumeAt.current > 5) {
+      // Remember where we were in the old file: a different cut maps by proportion once the new length is known.
+      pendingMap.current = { pos: resumeAt.current, fromDur: lastDur.current, fromCut: cutOf(prevTitle.current ?? "") };
+    }
+    const restart = newSource ? null : restartReq.current;
+    restartReq.current = null;
+    if (newSource) {
+      p.ladder.onSourceChange();
+      triedLegacy.current = false;
+      lastDur.current = null;
+    }
+    startedHash.current = p.hash;
+    prevTitle.current = p.sourceTitle ?? null;
     startedFor.current = key;
     t0.current = Date.now();
     setStartMs(null);
@@ -172,16 +246,43 @@ export function Player(p: Props) {
     jumpRetried.current = false;
     progressed.current = false;
     audioChecked.current = false;
-    tried.current = new Set();
-    directRes.current = null;
+    if (!restart) {
+      tried.current = new Set();
+      directRes.current = null;
+    }
     autoLang.current = false;
     setNative([]);
-    setAudio(null);
+    if (!restart) setAudio(null);
+    const args = { media_type: p.type, tmdb_id: p.id, hash: p.hash, season: p.season, episode: p.episode };
     (async () => {
       try {
         dropRemux();
         let res: PlayResult | null;
-        if (p.release && !remuxSupported() && playPath(p.release) === "hls") {
+        if (restart?.stage === "hls") {
+          // Same source, same transcode: a fresh link (refresh) or the same one again (reconnect).
+          setStatus("Reconnecting…");
+          const prev = readyRef.current;
+          res = restart.fresh || !prev || prev.mode !== "hls" ? await refreshPlay({ ...args, mode: "hls", audio_index: audio ?? undefined }) : { ...prev };
+        } else if (restart?.stage === "direct" || restart?.stage === "remux") {
+          setStatus(restart.fresh ? "Getting a fresh link…" : "Reconnecting…");
+          const direct = restart.fresh || !directRes.current ? await refreshPlay({ ...args, mode: "direct" }) : directRes.current;
+          directRes.current = direct;
+          if (cancelled) return;
+          if (restart.stage === "direct") res = { ...direct, mode: "direct" };
+          else {
+            const plan = await planFile(direct, resumeAt.current, prefLang(), { forceRemux: true, engine: restart.engine });
+            if (cancelled) {
+              plan.session?.destroy();
+              return;
+            }
+            res = await realise(direct, plan, () => cancelled);
+          }
+        } else if (!restart && prefsRef.current.providerTranscoding === "prefer") {
+          // The viewer asked for the provider's conversion first (Advanced > Provider transcoding).
+          setStatus("Preparing a transcoded stream…");
+          tried.current.add("hls");
+          res = await playReq("hls");
+        } else if (p.release && !remuxSupported() && playPath(p.release) === "hls") {
           // Old browser that can neither play nor repackage this file: straight to the transcode.
           setStatus("Preparing a transcoded stream…");
           tried.current.add("hls");
@@ -201,7 +302,13 @@ export function Player(p: Props) {
         }
         if (res && !cancelled) setReady(res);
       } catch (e) {
-        if (!cancelled) fail(e);
+        if (cancelled) return;
+        if (e instanceof ApiError && e.status === 401) return fail(e);
+        startErr.current = e;
+        // A server/network failure may pass; a refusal for this source ("not cached", "not offered") won't:
+        // go to the next source. Both go through the recovery ladder (bounded, and only if auto-switch is on).
+        const st = e instanceof ApiError ? e.status : 0;
+        problemRef.current(st === 0 || st >= 500 || st === 408 || st === 429 ? { kind: "http", status: st } : { kind: "media", code: 4, message: "source refused" });
       } finally {
         settled = !cancelled;
       }
@@ -213,7 +320,7 @@ export function Player(p: Props) {
       if (!settled && startedFor.current === key) startedFor.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.type, p.id, p.season, p.episode, p.hash, p.waitForRelease, p.release, playReq, fail, realise]);
+  }, [p.type, p.id, p.season, p.episode, p.hash, p.waitForRelease, p.release, playReq, fail, realise, restartGen]);
   useEffect(() => () => dropRemux(), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Elapsed seconds while preparing, so a slow transcode doesn't look like a hang.
@@ -226,7 +333,7 @@ export function Player(p: Props) {
 
   // Something didn't work: step down one rung (direct -> browser remux -> TorBox transcode), keeping the position.
   const fallback = useCallback(
-    async (from: Stage, reason = "") => {
+    async (from: Stage, reason = "", skipRemux = false) => {
       console.warn("[marquee] falling back from", from, reason);
       tried.current.add(from);
       resumeAt.current = Math.max(placeNow(), resumeAt.current > 5 && lastPos.current < 1 ? resumeAt.current : 0);
@@ -239,7 +346,7 @@ export function Player(p: Props) {
       setReady(null);
       try {
         const d = directRes.current;
-        if (from === "direct" && d && !tried.current.has("remux") && remuxSupported()) {
+        if (from === "direct" && d && !skipRemux && !tried.current.has("remux") && remuxSupported()) {
           tried.current.add("remux");
           setStatus(reason === "reading every audio track" ? "Reading the file's audio tracks…" : "Direct playback didn't work. Repackaging in your browser…");
           const plan = await planFile(d, resumeAt.current, prefLang(), { preferProxy: true, forceRemux: true });
@@ -249,22 +356,165 @@ export function Player(p: Props) {
           }
           plan.session?.destroy();
         }
-        if (!tried.current.has("hls")) {
+        if (!tried.current.has("hls") && prefsRef.current.providerTranscoding !== "never") {
           tried.current.add("hls");
           setStatus("Switching to a transcoded stream…");
           const res = await playReq("hls", audio);
           return void setReady({ ...res, note: `${from === "remux" ? "Browser remux" : "Direct play"} stopped${reason ? ` (${reason.slice(0, 120)})` : ""}, so TorBox converts it` });
         }
-        setError("This file won't play on this device, even transcoded. Try another source.");
-        p.onFail("Playback failed");
+        // Nothing left on this source: the ladder decides (another source, or show the error).
+        tried.current.add("hls");
+        problemRef.current({ kind: "media", code: 4, message: "no playable path on this device" });
       } catch (e) {
-        fail(e);
+        if (e instanceof ApiError && e.status === 401) return fail(e);
+        startErr.current = e;
+        problemRef.current({ kind: "media", code: 4, message: "source refused" });
       }
     },
-    [playReq, realise, audio, fail, p],
+    [playReq, realise, audio, fail],
   );
-  const fallbackRef = useRef<(s: Stage, reason?: string) => Promise<void>>(async () => undefined);
+  const fallbackRef = useRef<(s: Stage, reason?: string, skipRemux?: boolean) => Promise<void>>(async () => undefined);
   fallbackRef.current = fallback;
+
+  // --- automatic recovery ------------------------------------------------------------------------------------
+  // Every automatic reaction to a problem goes through here: classify it, ask the ladder for the next step
+  // (bounded, see lib/playback/recovery.ts), run it. Seeking, pausing and short blips never get this far.
+  const startErr = useRef<unknown>(null);
+  const restartWith = (r: Restart) => {
+    restartReq.current = r;
+    setReady(null);
+    setRestartGen((g) => g + 1);
+  };
+  const giveUp = (cls: ErrorClass) => {
+    const e = startErr.current;
+    const msg =
+      e instanceof ApiError
+        ? e.message
+        : cls === "expired"
+        ? "The link to this file keeps expiring. Try another source."
+        : cls === "network"
+        ? "The connection to this source keeps dropping. Try another source."
+        : "This file won't play on this device. Try another source.";
+    startErr.current = null;
+    dropRemux();
+    setError(msg);
+    props.current.onFail(msg);
+  };
+  const recoverInPlace = () => {
+    const v = videoEl();
+    const prov = player.current?.provider;
+    if (prov && isHLSProvider(prov) && prov.instance) {
+      prov.instance.recoverMediaError();
+      prov.instance.startLoad(v?.currentTime ?? -1);
+      return;
+    }
+    if (v) {
+      wakeBoost(v);
+      v.currentTime = v.currentTime + 0.05; // past whatever boundary the decoder is stuck on (re-reads for the remux)
+    }
+  };
+  const problem = (sig: Signal) => {
+    if (!alive.current || recovering.current) return;
+    const v = classify(sig);
+    const pp = props.current;
+    const pr = prefsRef.current;
+    const mode = readyRef.current?.mode ?? null;
+    const ctx: LadderCtx = {
+      engineAvailable: (mode === "direct" && remuxSupported() && !tried.current.has("remux")) || (mode === "remux" && remux.current?.engine === "mme" && !triedLegacy.current),
+      transcodeAvailable: mode !== null && mode !== "hls" && !tried.current.has("hls") && pr.providerTranscoding !== "never",
+      refreshAvailable: mode !== null || !startErr.current,
+      autoSwitch: pr.autoSwitch,
+      hasNextSource: pp.canSwitch.next,
+      hasLowerQuality: pp.canSwitch.lower,
+    };
+    const d = pp.ladder.next(v.cls, ctx, Date.now(), v.act);
+    if (v.act) console.warn("[marquee] playback problem", v.cls, v.detail, "->", d.step ?? d.reason);
+    if (!d.step) {
+      if (v.act && d.reason !== "cooldown" && DEAD.includes(sig.kind)) giveUp(v.cls);
+      return;
+    }
+    const step = d.step;
+    healthyFrom.current = lastPos.current;
+    fixes.current = [...fixes.current.slice(-7), `${v.cls}: ${step}`];
+    reportFailure({ media_type: pp.type, tmdb_id: pp.id, season: pp.season, episode: pp.episode, hash: pp.hash, mode: mode ?? "start", error_class: v.cls, step, detail: v.detail.replace(/https?:\/\/\S+/g, "[url]"), position: Math.round(placeNow()) });
+    if (STEP_NOTE[step]) say(STEP_NOTE[step]);
+    const hash = pp.hash;
+    recovering.current = true;
+    void (async () => {
+      try {
+        if (d.waitMs) await sleep(d.waitMs);
+        if (!alive.current || props.current.hash !== hash) return; // navigated away or switched meanwhile
+        switch (step) {
+          case "recover":
+            recoverInPlace();
+            break;
+          case "reconnect":
+          case "refresh":
+            restartWith({ stage: mode, fresh: step === "refresh" });
+            break;
+          case "engine":
+            if (mode === "remux") {
+              triedLegacy.current = true;
+              restartWith({ stage: "remux", fresh: false, engine: "legacy" });
+            } else await fallbackRef.current("direct", v.detail);
+            break;
+          case "transcode":
+            await fallbackRef.current(mode ?? "direct", v.detail, true);
+            break;
+          case "source":
+          case "quality": {
+            const res = props.current.release?.resolution ?? null;
+            const label = props.current.onAutoSwitch(step, v.detail, res);
+            if (!label) giveUp(v.cls);
+            else say(step === "quality" ? `Playback was struggling here, so it switched to ${label}.` : `That source stopped working, so it switched to ${label}.`, 6000);
+            break;
+          }
+        }
+      } finally {
+        recovering.current = false;
+      }
+    })();
+  };
+  const problemRef = useRef(problem);
+  problemRef.current = problem;
+
+  // Persistent buffering while playing (not seeking, not paused, tab visible): after STALL_ACT_S the ladder
+  // gets a say. A remux still receiving data counts at half speed (slow, not stuck).
+  useEffect(() => {
+    if (!ready) return;
+    let stalled = 0;
+    let lastBytes = -1;
+    const t = setInterval(() => {
+      const v = videoEl();
+      if (!v || !playing.current || document.hidden) return void (stalled = 0);
+      const waiting = !v.paused && !v.seeking && !v.ended && v.readyState < 3;
+      if (!waiting) return void (stalled = 0);
+      const bytes = remux.current?.appended ?? -1;
+      stalled += bytes > lastBytes && lastBytes >= 0 ? 0.5 : 1;
+      lastBytes = bytes;
+      if (stalled >= STALL_ACT_S && Math.floor(stalled) % 4 === 0) problemRef.current({ kind: "stall", seconds: stalled, seeking: v.seeking, paused: v.paused, online: navigator.onLine, hidden: document.hidden });
+    }, 1000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
+
+  // Decoder overload: a high dropped-frame ratio over ~20 s of normal-speed, visible playback.
+  useEffect(() => {
+    if (!ready) return;
+    let samples: { dropped: number; total: number }[] = [];
+    const t = setInterval(() => {
+      const v = videoEl();
+      if (!v || !progressed.current || v.paused || document.hidden || v.playbackRate > 1.25) return void (samples = []);
+      const f = frameCounts(v);
+      if (!f) return;
+      samples = [...samples.slice(-4), f];
+      if (samples.length < 5) return;
+      const a = samples[0];
+      problemRef.current({ kind: "frames", dropped: f.dropped - a.dropped, total: f.total - a.total, hidden: document.hidden });
+    }, 5000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
 
   // Never started? Don't leave the viewer staring at a spinner. A remux that keeps receiving data is slow, not
   // stuck (a 4K file over a modest link), so it gets more time as long as bytes keep arriving.
@@ -280,7 +530,7 @@ export function Player(p: Props) {
       last = got;
       if (stalls >= 3) {
         clearInterval(t);
-        void fallbackRef.current(mode, "no data arrived for 15 s");
+        problemRef.current({ kind: "start_timeout", seconds: 15, bytesArriving: false });
       }
     }, 5000);
     return () => clearInterval(t);
@@ -289,11 +539,7 @@ export function Player(p: Props) {
   // Audio switching. Browser remux: instant, in place. HLS: the manifest carries every language where TorBox
   // makes one, otherwise a new stream is built while the current one KEEPS PLAYING, then swapped at the same second.
   const rememberLang = (lang?: string) => {
-    try {
-      if (lang) localStorage.setItem(PREF_KEY, lang2(lang));
-    } catch {
-      /* private mode */
-    }
+    if (lang && /^[a-z]{2}$/.test(lang2(lang))) setPrefs({ audioLanguage: lang2(lang) });
   };
   const changeAudio = async (index: number) => {
     const pl = player.current;
@@ -361,6 +607,20 @@ export function Player(p: Props) {
     api<SubtitleTrack[]>(`/api/subtitles/${p.type}/${p.id}?${qs}`).then(setSubs).catch(() => undefined);
   }, [p.type, p.id, p.season, p.episode, fileName]);
 
+  // Subtitles follow the viewer across files and sources: their last language, or (set to "always") their audio
+  // language. Turning them off is remembered too.
+  useEffect(() => {
+    if (!subs.length || (subPick && subs.some((s) => s.label === subPick))) return;
+    const pr = prefsRef.current;
+    const want = pr.subtitles === "off" ? null : pr.subtitleLanguage ?? (pr.subtitles === "always" ? pr.audioLanguage : null);
+    const hit = want ? subs.find((s) => lang2(s.lang) === want) : undefined;
+    if (hit) setSubPick(hit.label);
+  }, [subs, subPick]);
+  const onSubPick = useCallback((label: string | null, lang: string | null) => {
+    setSubPick(label);
+    setPrefs({ subtitleLanguage: label && lang && /^[a-z]{2}$/.test(lang2(lang)) ? lang2(lang) : null });
+  }, []);
+
   // Save position every 15s, when hidden, and on exit.
   const save = useCallback(() => {
     const pl = player.current;
@@ -423,6 +683,32 @@ export function Player(p: Props) {
     ? "Direct play (browser)"
     : "TorBox transcode (HLS)";
   const methodLabel = ready ? (ready.mode === "direct" ? "Direct play" : ready.mode === "remux" ? "Browser remux" : "Transcoded by TorBox") : "";
+  // REWIRE (providers merge): the play/plan response will name the provider; TorBox is the only one today.
+  const providerName = (ready as (PlayResult & { provider?: string }) | null)?.provider ?? "TorBox";
+  const readDiag = useCallback(
+    () =>
+      collect({
+        video: videoEl(),
+        mode: ready?.mode ?? "",
+        engineLabel,
+        session: remux.current,
+        hints: ready?.hints ?? null,
+        file: ready?.file ?? null,
+        provider: providerName,
+        startMs,
+        recoveries: fixes.current,
+        snapshot: (() => {
+          try {
+            const sn = diagnostics.snapshot();
+            return { rebuffers: sn.rebuffers, rebufferMs: sn.rebufferMs, heapMB: sn.heapMB };
+          } catch {
+            return null;
+          }
+        })(),
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ready, engineLabel, providerName, startMs],
+  );
 
   return (
     <div className="h-full w-full">
@@ -430,7 +716,7 @@ export function Player(p: Props) {
         {ready && !error && (
           <MediaPlayer
             ref={player}
-            key={p.hash + ":" + ready.mode + ":" + ready.url.slice(-24)}
+            key={p.hash + ":" + ready.mode + ":" + ready.url.slice(-24) + ":" + restartGen}
             storage="marquee-player"
             // Where to start: the player applies this once the film can play, and without it re-applied 0:00 over
             // our resume jump, so every resumed film showed its opening seconds first.
@@ -503,13 +789,32 @@ export function Player(p: Props) {
                 provider.library = () => import("hls.js");
                 // Buffer two minutes ahead (up to ten when the stream is light), capped in bytes so phones stay within
                 // their memory; hls.js trims to fit by itself. Safari plays HLS natively and buffers on its own.
-                provider.config = { maxBufferLength: 120, maxMaxBufferLength: 600, maxBufferSize: (/iPhone|iPad|Android/i.test(navigator.userAgent) ? 90 : 200) * 1000 * 1000, backBufferLength: 30, enableWorker: true, capLevelToPlayerSize: true, startFragPrefetch: true, manifestLoadingMaxRetry: 4, levelLoadingMaxRetry: 4, fragLoadingMaxRetry: 6, nudgeMaxRetry: 8 };
+                // The viewer's buffering preference (Advanced) adjusts the defaults.
+                const pr = prefsRef.current;
+                const ahead = pr.bufferSeconds || { auto: 120, conservative: 30, aggressive: 300 }[pr.buffering];
+                const bytes = (/iPhone|iPad|Android/i.test(navigator.userAgent) ? 90 : 200) * (pr.buffering === "conservative" ? 0.5 : 1);
+                provider.config = { maxBufferLength: ahead, maxMaxBufferLength: Math.max(ahead, pr.buffering === "conservative" ? 60 : 600), maxBufferSize: bytes * 1000 * 1000, backBufferLength: 30, enableWorker: true, capLevelToPlayerSize: true, startFragPrefetch: true, manifestLoadingMaxRetry: 4, levelLoadingMaxRetry: 4, fragLoadingMaxRetry: 6, nudgeMaxRetry: 8 };
               }
             }}
             onLoadedMetadata={() => {
               // Jump to the resume point as soon as the length is known, before the first frame: applying it on
               // play showed (and fetched) the opening seconds first, then jumped, costing a second or two.
               const pl = player.current;
+              const d = pl?.duration ?? 0;
+              const full = ready.mode !== "hls" && isFinite(d) && d > 60; // a transcode reports only what's converted so far
+              const map = pendingMap.current;
+              if (pl && map) {
+                // Switched source: a different cut of a different length resumes at the same point of the film.
+                pendingMap.current = null;
+                const m = mapPosition({ ...map, toDur: full ? d : null, toCut: cutOf(p.sourceTitle ?? "") });
+                if (m.rule === "proportional" && Math.abs(m.at - resumeAt.current) > 5) {
+                  resumeAt.current = m.at;
+                  pl.currentTime = m.at;
+                  resumed.current = true;
+                  say("This source is a different cut, so playback continues from the same scene.");
+                }
+              }
+              if (full) lastDur.current = d;
               if (pl && !resumed.current && resumeAt.current > 5) {
                 pl.currentTime = resumeAt.current;
                 resumed.current = true;
@@ -525,6 +830,8 @@ export function Player(p: Props) {
                 }
                 setStartMs(Date.now() - t0.current);
                 console.info("[marquee] started", ready.mode, `${Date.now() - t0.current}ms`);
+                const sp = prefsRef.current.speed;
+                if (player.current && sp !== 1 && player.current.playbackRate !== sp) player.current.playbackRate = sp;
               }
               playing.current = true;
               const pl = player.current;
@@ -543,7 +850,7 @@ export function Player(p: Props) {
                 audioChecked.current = true;
                 const v = document.querySelector("video") as (HTMLVideoElement & { webkitAudioDecodedByteCount?: number }) | null;
                 if (v && typeof v.webkitAudioDecodedByteCount === "number" && v.webkitAudioDecodedByteCount === 0 && !v.muted && remuxSupported() && !tried.current.has("remux")) {
-                  void fallbackRef.current("direct", "no sound from this file's audio here");
+                  problemRef.current({ kind: "no_audio" });
                   return;
                 }
               }
@@ -555,9 +862,17 @@ export function Player(p: Props) {
                   pl.currentTime = resumeAt.current;
                   return;
                 }
-                if (!progressed.current) startedAtPos.current = currentTime;
+                if (!progressed.current) {
+                  startedAtPos.current = currentTime;
+                  healthyFrom.current = currentTime;
+                }
                 progressed.current = true;
                 lastPos.current = currentTime;
+                // A minute of clean playback: the cheap retries are available again for an unrelated hiccup later.
+                if (currentTime - healthyFrom.current > 60) {
+                  healthyFrom.current = currentTime;
+                  p.ladder.onHealthy();
+                }
               }
               const d = player.current?.duration ?? 0;
               if (p.next && d > 300) setShowNext(d - currentTime < 40);
@@ -573,12 +888,10 @@ export function Player(p: Props) {
             }}
             onEnded={() => p.next && p.onNext()}
             onError={(detail) => {
-              if (ready.mode !== "hls") return void fallback(ready.mode as Stage);
-              const why = [detail?.code, detail?.message].filter(Boolean).join(" ");
-              const msg = `The stream stopped working${why ? ` (${why})` : ""}.`;
               console.error("[marquee] playback error", detail);
-              setError(msg);
-              p.onFail(msg);
+              const e = detail?.error as { response?: { code?: number }; data?: { response?: { code?: number } } } | undefined;
+              const status = e?.response?.code ?? e?.data?.response?.code;
+              problemRef.current({ kind: "media", code: detail?.code, message: detail?.message, status: typeof status === "number" && status >= 400 ? status : undefined });
             }}
           >
             <MediaProvider>
@@ -591,7 +904,7 @@ export function Player(p: Props) {
               subShift={subShift}
               onSubShift={setSubShift}
               onScrubAt={hlsUrl ? (t) => void warmer.current?.warm(t) : undefined}
-              onSubPick={setSubPick}
+              onSubPick={onSubPick}
               player={player}
               title={p.title}
               subtitle={p.type === "tv" && p.season != null && p.episode != null ? epLabel(p.season, p.episode) : undefined}
@@ -605,6 +918,12 @@ export function Player(p: Props) {
               }
               onBack={p.onBack}
               actions={p.actions}
+              sources={p.sources}
+              currentRes={p.release?.resolution ?? null}
+              onApplyQuality={p.onApplyQuality}
+              onRestart={() => restartWith({ stage: null, fresh: false })}
+              engineNow={engineLabel}
+              diagnostics={readDiag}
               cast={
                 ready.mode === "hls"
                   ? { url: ready.url, mime: "application/x-mpegURL", title: p.title, poster: bg }
@@ -638,6 +957,8 @@ export function Player(p: Props) {
                   <p className="break-all">{ready.file.name}{ready.file.size > 0 && <> · {fmtSize(ready.file.size)}</>}</p>
                   {startMs !== null && <p>Started in {(startMs / 1000).toFixed(1)}s</p>}
                   <p>Engine: {engineLabel}</p>
+                  <p>Source from {providerName}</p>
+                  {fixes.current.length > 0 && <p>Automatic fixes: {fixes.current.slice(-3).join(" → ")}</p>}
                   <p>
                     {dev.label} · screen up to {dev.maxRes >= 2160 ? "4K" : `${dev.maxRes}p`} · {dev.hevc ? "HEVC" : "no HEVC"} · {dev.mse ? "browser remux available" : "no browser remux"} · {[dev.audio.ac3 && "AC-3", dev.audio.eac3 && "E-AC-3"].filter(Boolean).join(" + ") || "no Dolby audio"} · {dev.hdr ? "HDR display" : "SDR display"}
                   </p>
@@ -672,6 +993,11 @@ export function Player(p: Props) {
             <VolumeX size={17} /> Tap for sound
           </button>
         )}
+        {notice && (
+          <div role="status" aria-live="polite" className="pointer-events-none absolute inset-x-0 top-4 z-30 mx-auto flex w-fit max-w-[92%] items-center gap-2 rounded-full border border-white/10 bg-black/70 px-4 py-2 text-xs text-bone backdrop-blur-md animate-rise">
+            <Info size={14} className="shrink-0 text-amber-glow" /> {notice}
+          </div>
+        )}
         {toast && <div className="absolute left-1/2 top-4 z-30 -translate-x-1/2 rounded-full border border-ember/40 bg-black/80 px-4 py-2 text-xs text-ember backdrop-blur-md">{toast}</div>}
 
         {(!ready || error) && (
@@ -700,6 +1026,9 @@ export function Player(p: Props) {
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-ink-950/90 px-6 text-center">
             <AlertTriangle className="text-ember" size={34} />
             <p className="max-w-md text-sm text-bone">{error}</p>
+            <button className="btn-ghost mt-2 !py-2 text-xs" onClick={() => p.onFail(error)}>
+              <ListVideo size={15} /> Choose another source
+            </button>
           </div>
         )}
 

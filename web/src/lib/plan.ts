@@ -28,8 +28,8 @@ const upper = (c: string) => ({ eac3: "E-AC-3", ac3: "AC-3", dtshd: "DTS-HD", tr
 
 /** The experimental engine (MME) when it's switched on, falling back to the legacy remux on the same URL if the
  *  engine itself can't start (no WASM, worker blocked). A file the engine can't play fails the same way in both. */
-async function openEngine(src: string, startAt: number, lang: string): Promise<EngineSession> {
-  if (mmeEnabled()) {
+async function openEngine(src: string, startAt: number, lang: string, engine?: "mme" | "legacy"): Promise<EngineSession> {
+  if (engine ? engine === "mme" : mmeEnabled()) {
     try {
       const { MmeSession } = await import("@marquee/mme/session");
       return await MmeSession.open(src, startAt, lang);
@@ -42,9 +42,9 @@ async function openEngine(src: string, startAt: number, lang: string): Promise<E
   return RemuxSession.open(src, startAt, lang);
 }
 
-async function openSession(sources: string[], startAt: number, lang: string): Promise<EngineSession | null> {
+async function openSession(sources: string[], startAt: number, lang: string, engine?: "mme" | "legacy"): Promise<EngineSession | null> {
   for (const src of sources) {
-    const opening = openEngine(src, startAt, lang);
+    const opening = openEngine(src, startAt, lang, engine);
     const late = new Promise<null>((r) => setTimeout(() => r(null), 14000));
     try {
       const s = await Promise.race([opening, late]);
@@ -63,6 +63,8 @@ export interface PlanOpts {
   preferProxy?: boolean;
   /** Skip "play as-is": it already failed at runtime. */
   forceRemux?: boolean;
+  /** Use this engine for the remux regardless of the MME flag (recovery: MME failed, retry with legacy). */
+  engine?: "mme" | "legacy";
 }
 
 function obviouslyDirect(h: PlayResult["hints"], dv: ReturnType<typeof device>): boolean {
@@ -99,7 +101,7 @@ export async function planFile(res: PlayResult, startAt: number, lang: string, o
 
   let session: EngineSession | null = null;
   try {
-    session = await openSession(sources, startAt, lang);
+    session = await openSession(sources, startAt, lang, opts.engine);
   } catch (e) {
     return { stage: "hls", note: `${(e as Error).message}, so TorBox converts it` };
   }
