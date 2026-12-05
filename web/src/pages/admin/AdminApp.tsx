@@ -1,4 +1,4 @@
-import { Activity, Cloud, Copy, Gauge as GaugeIcon, KeyRound, Link2, LogOut, RefreshCw, Rss, Settings2, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Activity, Cloud, Copy, Gauge as GaugeIcon, KeyRound, Link2, LogOut, RefreshCw, Server, Rss, Settings2, SlidersHorizontal, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ApiError, admin, adminSend, adminToken, post } from "../../api";
@@ -6,15 +6,17 @@ import { Wordmark } from "../../components/Logo";
 import AdvancedTab from "./AdvancedTab";
 import CloudflareTab from "./CloudflareTab";
 import MonitorTab from "./MonitorTab";
+import ProvidersTab from "./ProvidersTab";
 import { usePoll } from "./usePoll";
 
-type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "advanced" | "monitor" | "cloudflare";
+type Tab = "overview" | "links" | "sources" | "quality" | "keys" | "advanced" | "monitor" | "cloudflare" | "providers";
 const TABS: { id: Tab; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "links", label: "Invite links", icon: Link2 },
   { id: "sources", label: "Sources", icon: Rss },
   { id: "quality", label: "Quality", icon: SlidersHorizontal },
   { id: "keys", label: "Keys", icon: KeyRound },
+  { id: "providers", label: "Providers", icon: Server },
   { id: "advanced", label: "Advanced", icon: Settings2 },
   { id: "monitor", label: "Monitor", icon: GaugeIcon },
   { id: "cloudflare", label: "Cloudflare", icon: Cloud },
@@ -712,6 +714,7 @@ export default function AdminApp() {
         {tab === "advanced" && <AdvancedTab />}
         {tab === "monitor" && <MonitorTab />}
         {tab === "cloudflare" && <CloudflareTab />}
+        {tab === "providers" && <ProvidersTab />}
       </main>
     </div>
   );

@@ -10,7 +10,9 @@ from collections.abc import AsyncIterator
 
 from .adult import is_adult
 from .language import is_english
-from . import indexers as ix_mod, library, settings_store as store, torbox
+from . import advanced, indexers as ix_mod, library, settings_store as store, smart
+from .providers import registry
+from .providers.errors import ProviderError
 from .indexers import Candidate
 from .rds import redis
 from .release import browser_friendly, is_blocked, parse, passes, pick_file, score
@@ -24,7 +26,7 @@ _NOT_THIS = re.compile(r"\bnot[\s._-]+the[\s._-]+[\w'.-]+(?:[\s._-]+[\w'.-]+){0,
 
 def to_item(c: Candidate, q: dict) -> dict:
     rel = parse(c.title, c.filename)
-    return {
+    item = {
         "hash": c.hash,
         "title": c.title or c.filename,
         "size": c.size,
@@ -35,6 +37,13 @@ def to_item(c: Candidate, q: dict) -> dict:
         "release": rel.to_dict(),
         "score": score(rel, seeders=c.seeders, cached=bool(c.cached), owned=c.owned, q=q),
     }
+    if getattr(c, "providers", None):
+        item["providers"] = list(c.providers)  # type: ignore[attr-defined]
+    if not c.cached and getattr(c, "maybe", None):
+        item["cache"] = "unknown"  # may be cached on a provider that can only tell when the torrent is added
+        item["providers"] = list(c.maybe)  # type: ignore[attr-defined]
+        item["score"] += 400  # below every confirmed-cached source (+1000), above plainly uncached ones
+    return item
 
 
 def _trusted(pool: dict[str, Candidate], media_type: str, imdb_answered: bool) -> list[Candidate]:
@@ -60,7 +69,7 @@ def rank(pool: dict[str, Candidate], q: dict, media_type: str = "tv", imdb_answe
         rel = parse(c.title, c.filename)
         if is_blocked(rel, q):
             continue
-        if not c.cached and not (q["allow_uncached_add"] and not q["cached_only"]):
+        if not c.cached and not (q["allow_uncached_add"] and not q["cached_only"]) and not getattr(c, "maybe", None):
             hidden += 1
             continue
         it = to_item(c, q)
@@ -83,19 +92,70 @@ async def _mark_cached(pool: dict[str, Candidate]) -> None:
     unknown = [c for c in pool.values() if c.cached is None]
     if not unknown:
         return
-    # Cap what we ask TorBox about: best-looking 300 by a cheap pre-score (3 parallel calls).
+    # Cap what we ask providers about: best-looking 300 by a cheap pre-score (3 parallel calls per provider).
     unknown.sort(key=lambda c: score(parse(c.title, c.filename), seeders=c.seeders, cached=False, owned=False, q=_PRE_Q), reverse=True)
-    status = await torbox.cached_status([c.hash for c in unknown[:300]])
+    hashes = [c.hash for c in unknown[:300]]
+    status, where, maybe = await _cache_across_providers(hashes)
     for c in unknown:
         if c.hash in status:
             c.cached = status[c.hash]
+        if where.get(c.hash):
+            c.providers = where[c.hash]  # type: ignore[attr-defined]
+        if maybe and not c.cached:
+            # A configured provider can't be asked in advance (no cache-check API): it may still have it.
+            c.maybe = maybe  # type: ignore[attr-defined]
     lib_hits = await redis.hmget("lib:hashes", [c.hash for c in unknown])
     for c, tid in zip(unknown, lib_hits):
         if tid:
             c.owned, c.cached = True, True
 
 
+async def _cache_across_providers(hashes: list[str]) -> tuple[dict[str, bool], dict[str, list[str]], list[str]]:
+    """(hash -> cached anywhere, hash -> providers that have it, providers that can only tell at add time).
+    Providers are asked in parallel with hard timeouts; one failing provider never sinks the rest. With a single
+    provider its error propagates exactly as before."""
+    ps = await registry.ordered()
+    if not ps:
+        ps = [registry.get("torbox")]  # unconfigured: TorBox raises its usual NO_KEY error
+    askable = [p for p in ps if p.supports("cache_check")]
+    maybe = [p.name for p in ps if not p.supports("cache_check")]
+    if not askable:
+        return {}, {}, maybe
+    if len(askable) == 1 and not maybe:
+        st = await registry.call(askable[0], "cached_status", hashes, flight=False)
+        return st, {h: [askable[0].name] for h, v in st.items() if v}, []
+    outcomes = await asyncio.gather(*(registry.call(p, "cached_status", hashes, flight=False) for p in askable), return_exceptions=True)
+    status: dict[str, bool] = {}
+    where: dict[str, list[str]] = {}
+    errors = []
+    for p, res in zip(askable, outcomes):
+        if isinstance(res, BaseException):
+            errors.append(res)
+            log.info("cache check skipped for %s: %s", p.name, getattr(res, "code", type(res).__name__))
+            continue
+        for h, v in res.items():
+            status[h] = status.get(h, False) or v
+            if v:
+                where.setdefault(h, []).append(p.name)
+    if errors and len(errors) == len(askable) and not maybe:
+        raise errors[0]
+    return status, where, maybe
+
+
 _PRE_Q = {"prefer_hdr": False, "browser_bias": 50}
+
+
+def _ready(items: list[dict], reason: str, t0: float) -> dict:
+    """The player may start now: `best` is the top source so far (the list may still improve)."""
+    return {"type": "ready", "reason": reason, "best": items[0]["hash"] if items else None,
+            "ms": int((time.monotonic() - t0) * 1000), "items": items[:10]}
+
+
+def _label(e: ProviderError) -> str:
+    try:
+        return registry.get(e.provider).label
+    except KeyError:
+        return "The provider"
 
 
 async def resolve(meta: dict, season: int | None, episode: int | None, ip: str) -> AsyncIterator[dict]:
@@ -129,38 +189,65 @@ async def resolve(meta: dict, season: int | None, episode: int | None, ip: str) 
         except Exception as e:  # noqa: BLE001
             return ix["name"], [], type(e).__name__, int((time.monotonic() - t0) * 1000)
 
-    tasks = [asyncio.create_task(run(ix)) for ix in indexers]
+    tasks = {asyncio.create_task(run(ix)): ix["name"] for ix in indexers}
     failed_all = True
     answered = False  # has any indexer returned results for this IMDb id?
+    # Progressive discovery: once a good-enough source is listed, wait at most good_enough_wait_s more before telling
+    # the player it can start ("ready"); later indexers still stream in. Nothing waits past discovery_timeout_s.
+    rt = (await advanced.get()).runtime
+    t0 = time.monotonic()
+    deadline = t0 + rt.discovery_timeout_s
+    good_at: float | None = None
+    ready_sent = False
+    items: list[dict] = []
+    pending = set(tasks)
+    skipped: list[str] = []
     try:
-        for fut in asyncio.as_completed(tasks):
-            name, res, err, ms = await fut
-            failed_all = failed_all and err is not None
-            answered = answered or bool(res)
-            for c in res:
-                if is_adult(f"{c.title} {c.filename}", title):  # never list adult releases
+        while pending:
+            now = time.monotonic()
+            until = deadline if good_at is None or ready_sent else min(deadline, good_at + rt.good_enough_wait_s)
+            if until - now <= 0:
+                if not ready_sent and good_at is not None:
+                    ready_sent = True
+                    yield _ready(items, "good_enough", t0)
                     continue
-                if c.hash in pool:
-                    pool[c.hash].merge(c)
-                else:
-                    pool[c.hash] = c
-            yield {"type": "indexer", "name": name, "count": len(res), "ms": ms, "error": err}
-            try:
-                await _mark_cached(pool)
-            except torbox.TorBoxError as e:
-                yield {"type": "error", "code": e.code, "message": e.detail or "TorBox is unavailable"}
-                return
-            items, hidden = rank(pool, q, mt, answered, title)
-            yield {"type": "streams", "final": False, "items": items, "hidden": hidden}
+                break
+            done, pending = await asyncio.wait(pending, timeout=until - now, return_when=asyncio.FIRST_COMPLETED)
+            for fut in done:
+                name, res, err, ms = fut.result()
+                failed_all = failed_all and err is not None
+                answered = answered or bool(res)
+                for c in res:
+                    if is_adult(f"{c.title} {c.filename}", title):  # never list adult releases
+                        continue
+                    if c.hash in pool:
+                        pool[c.hash].merge(c)
+                    else:
+                        pool[c.hash] = c
+                yield {"type": "indexer", "name": name, "count": len(res), "ms": ms, "error": err}
+                try:
+                    await _mark_cached(pool)
+                except ProviderError as e:
+                    yield {"type": "error", "code": e.code, "message": e.detail or f"{_label(e)} is unavailable"}
+                    return
+                items, hidden = rank(pool, q, mt, answered, title)
+                yield {"type": "streams", "final": False, "items": items, "hidden": hidden}
+                if good_at is None and smart.good_enough(items, min(1080, max(720, q["min_resolution"]))):
+                    good_at = time.monotonic()
+        skipped = sorted(tasks[t] for t in pending)
     finally:
         for t in tasks:
             t.cancel()
 
     items, hidden = rank(pool, q, mt, answered, title)
+    if skipped:
+        yield {"type": "warning", "message": "Some indexers were too slow and were skipped", "skipped": skipped}
     if indexers and failed_all and not pool:
         yield {"type": "warning", "message": "All indexers failed to respond"}
     else:
-        await redis.setex(ck, 7200 if items else 120, json.dumps({"items": items, "hidden": hidden}))
+        await redis.setex(ck, (600 if skipped else 7200) if items else 120, json.dumps({"items": items, "hidden": hidden}))
+    if not ready_sent and items:
+        yield _ready(items, "timeout" if skipped else "complete", t0)
     yield {"type": "streams", "final": True, "items": items, "hidden": hidden}
     yield {"type": "done"}
 
@@ -181,7 +268,10 @@ async def _prewarm(top: dict, season: int | None, episode: int | None, ip: str, 
         ck = f"play:{top['hash']}:{f['id']}:{ip}"
         if await redis.exists(ck):
             return
-        url = await torbox.request_dl_raw(item["id"], f["id"], ip or None)
+        lp = registry.get(await library.provider_name())
+        if lp.name != "torbox":
+            return  # only TorBox links were ever pre-warmed (other providers' links are fetched on Play)
+        url = await lp.download_url(item["id"], f["id"], ip or None)
         await redis.setex(ck, 480, url)
     except Exception as e:  # noqa: BLE001
         log.debug("prewarm skipped: %s", e)

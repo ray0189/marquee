@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import audit, devices, limiter, playback, resolver, search, subtitles, tmdb, torbox
 from ..logsafe import public_error
 from ..config import cfg
+from ..providers import registry
+from . import playback_api
 from ..db import get_db
 from ..deps import LinkInfo, _link_state, require_link
 from ..models import History, Link, iso, utcnow
@@ -249,7 +251,7 @@ async def streams(
 
     async def gen():
         try:
-            async for ev in resolver.resolve(m, season, episode, ip):
+            async for ev in playback_api.device_events(resolver.resolve(m, season, episode, ip), m, media_type, tmdb_id, season, episode, request):
                 if ev.get("type") == "streams" and ev.get("items"):
                     await resolver.remember_offered(m, season, episode, [i["hash"] for i in ev["items"]])
                 yield f"data: {json.dumps(ev)}\n\n"
@@ -293,6 +295,7 @@ class PlayReq(BaseModel):
     mode: Literal["direct", "hls"] = "direct"
     audio_index: int | None = None
     subtitle_index: int | None = None
+    provider: str | None = Field(None, max_length=20, pattern=r"^[a-z]+$")  # Phase 4: play this hash on one provider
 
 
 @router.post("/play")
@@ -309,7 +312,7 @@ async def play(body: PlayReq, request: Request, link: LinkInfo = Depends(require
         # any viewer could make the server add or stream arbitrary torrents on the owner's account.
         raise HTTPException(403, {"code": "SOURCE_UNKNOWN", "message": "That source wasn't found for this title. Pick one from the list."})
     t1 = time.monotonic()
-    res = await playback.play(body.hash.lower(), body.season, body.episode, body.mode, client_ip(request), body.audio_index, body.subtitle_index, link.id, film, link.device_id)
+    res = await playback.play(body.hash.lower(), body.season, body.episode, body.mode, client_ip(request), body.audio_index, body.subtitle_index, link.id, film, link.device_id, body.provider)
     if (took := time.monotonic() - t0) > 1.5:
         log.warning("slow play link=%s hash=%s mode=%s total=%.1fs tmdb=%.1fs", link.id, body.hash[:12], body.mode, took, t1 - t0)
     now = time.time()
@@ -510,7 +513,7 @@ async def media(sig: str, request: Request):
     # round trip per hop before the first byte.
     url = await redis.get(fk) or await redis.get(ck)
     if not url:
-        url = await torbox.request_dl_raw(tid, fid, None)
+        url = await registry.get("torbox").download_url(tid, fid, None)  # /api/media handles are TorBox's
         await redis.setex(ck, 480, url)
     headers = {"Range": request.headers["range"]} if "range" in request.headers else {}
     c = client()

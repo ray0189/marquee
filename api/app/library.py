@@ -1,11 +1,10 @@
-"""Index of the owner's TorBox library, kept in Redis by the worker.
+"""Index of the owner's provider library (TorBox when configured, as before), kept in Redis by the worker.
 Request paths only read this index; they never call mylist."""
 
 import json
 import re
 import time
 
-from . import torbox
 from .indexers import Candidate
 from .rds import redis
 from .adult import is_adult
@@ -27,8 +26,24 @@ def _slim(item: dict) -> dict | None:
     return {"id": item["id"], "hash": str(item["hash"]).lower(), "name": item.get("name") or "", "size": item.get("size") or 0, "files": files}
 
 
+async def _provider():
+    from .providers import registry
+
+    # No provider configured: TorBox raises its usual NO_KEY error, exactly as before.
+    return await registry.library_provider() or registry.get("torbox")
+
+
+async def provider_name() -> str:
+    """Which provider's ids the index holds."""
+    return (await redis.get("lib:provider")) or "torbox"
+
+
 async def sync() -> dict:
-    items = [s for it in await torbox.mylist_all() if (s := _slim(it))]
+    from .providers import registry
+
+    p = await _provider()
+    listing = await registry.call(p, "library", timeout=900, flight=True, skip_if_open=False)
+    items = [s for it in listing if (s := _slim(it))]
     if not items:
         # One empty answer may be a TorBox hiccup; two in a row means the library really is empty, and a stale
         # index would keep offering files that no longer exist.
@@ -49,18 +64,19 @@ async def sync() -> dict:
     pipe.rename("lib:hashes:new", "lib:hashes")
     pipe.set("lib:names", json.dumps(names))
     pipe.set("lib:synced_at", str(int(time.time())))
+    pipe.set("lib:provider", p.name)
     await pipe.execute()
     return {"items": len(items)}
 
 
 async def clear() -> None:
-    await redis.delete("lib:items", "lib:hashes", "lib:names", "lib:synced_at")
+    await redis.delete("lib:items", "lib:hashes", "lib:names", "lib:synced_at", "lib:provider")
 
 
 async def stats() -> dict:
     n = await redis.hlen("lib:hashes")
     at = await redis.get("lib:synced_at")
-    return {"items": n, "synced_at": int(at) if at else None}
+    return {"items": n, "synced_at": int(at) if at else None, "provider": await provider_name()}
 
 
 async def item_by_hash(h: str) -> dict | None:

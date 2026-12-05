@@ -12,23 +12,34 @@ from typing import Any
 from . import limiter, settings_store as store
 from .config import cfg
 from .http import client
+from .providers.errors import ProviderAuthError, ProviderError, ProviderRateLimited
 from .rds import redis
 
 log = logging.getLogger("marquee.torbox")
 
 
-class TorBoxError(Exception):
+class TorBoxError(ProviderError):
+    """Still raised (and caught) under this name everywhere; it is also a ProviderError so the provider layer
+    treats TorBox like any other provider."""
+
     def __init__(self, code: str, detail: str = "", status: int | None = None):
-        super().__init__(f"{code}: {detail}")
-        self.code, self.detail, self.status = code, detail, status
+        super().__init__(code, detail, status, "torbox")
+
+    @property
+    def kind(self) -> str:  # type: ignore[override]
+        if self.status == 404:
+            return "not_found"
+        if self.status is not None and self.status >= 500:
+            return "unavailable"
+        return "upstream"
 
 
-class TorBoxAuthError(TorBoxError):
-    pass
+class TorBoxAuthError(TorBoxError, ProviderAuthError):
+    kind = "auth"  # type: ignore[assignment]
 
 
-class TorBoxRateLimited(TorBoxError):
-    pass
+class TorBoxRateLimited(TorBoxError, ProviderRateLimited):
+    kind = "rate_limited"  # type: ignore[assignment]
 
 
 async def _call(
