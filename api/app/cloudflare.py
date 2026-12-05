@@ -444,13 +444,14 @@ def env_lines(c: CfConfig) -> str:
     w, a = c.watch_hostname or "watch.example.com", c.admin_hostname or "admin.example.com"
     lines = [
         "# --- Cloudflare Tunnel (add to .env next to compose.yaml) ---",
-        "# Tunnel token: Cloudflare dashboard > Zero Trust > Networks > Tunnels > your tunnel > the token in the install command.",
+        "# Tunnel token: Cloudflare dashboard > Zero Trust > Networks > Tunnels > your tunnel > the eyJ... token in the install command.",
         "CLOUDFLARE_TUNNEL_TOKEN=<paste the tunnel token here>",
+        "COMPOSE_PROFILES=tunnel",
         f"WATCH_HOST={w}",
-        f"ADMIN_HOST={a}",
+        f"ADMIN_HOST={a}" if c.admin_hostname else "# ADMIN_HOST=<only if you also publish the admin panel>",
         f"PUBLIC_WATCH_URL=https://{w}",
     ]
-    if c.access_expected:
+    if c.access_expected and c.admin_hostname:
         lines += [
             "# Cloudflare Access for the admin hostname: your team name (<team>.cloudflareaccess.com) and the",
             "# application's AUD tag (Zero Trust > Access > Applications > your app > Overview).",
@@ -460,10 +461,12 @@ def env_lines(c: CfConfig) -> str:
         ]
     lines += [
         "",
-        "# Then apply it:",
-        "#   docker compose up -d                      # web/api pick up the hostnames",
-        "#   docker compose --profile tunnel up -d     # starts cloudflared with the token",
-        f"# Tunnel public hostnames (dashboard, or the automated Apply): {w} -> {c.origin_url}, {a} -> {c.origin_url}",
+        "# Then, in the same folder:",
+        "#   docker compose up -d",
+        "#   docker compose logs cloudflared --tail 20   # look for \"Registered tunnel connection\"",
+        f"# Tunnel public hostnames (dashboard, or the automated Apply): {w} -> {c.origin_url}"
+        + (f", {a} -> {c.origin_url}" if c.admin_hostname else ""),
+        "# Admin > Keys > Address friends use: " + f"https://{w}",
     ]
     return "\n".join(lines) + "\n"
 
