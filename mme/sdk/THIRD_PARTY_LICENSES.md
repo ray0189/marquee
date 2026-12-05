@@ -2,13 +2,13 @@
 
 **MME itself** (`mme/core`, `mme/sdk`, `mme/codecs` scripts) is MIT-licensed, like Marquee.
 
-Audit date: 2026-11-29. Method: the full production dependency tree of the web app (`npm ls --omit=dev --all`) with
+Audit dates: 2026-11-29 (first audit); re-checked 2026-12-05 (Phase 5), see "2026-12-05 re-check" below. Method: the full production dependency tree of the web app (`npm ls --omit=dev --all`) with
 each package's declared licence, the Rust crates compiled into the WASM core (`cargo metadata`), the configure flags
 of every FFmpeg build, and a check that no GPL code ends up in the built bundle.
 
 ## Result
 
-| Component | Licence | Shipped how | Obligations met |
+| Component | Licence | Shipped how | Obligations / status |
 | --- | --- | --- | --- |
 | MME core (Rust → WASM) | MIT | `mme_core_bg.wasm` | — |
 | wasm-bindgen, cfg-if, bumpalo, proc-macro2, quote, syn, unicode-ident, rustversion | MIT OR Apache-2.0 (unicode-ident also Unicode-3.0) | compiled into the core / build only | notices below |
@@ -55,6 +55,41 @@ an empty MIT module. **Anyone bundling the SDK themselves must add the same alia
   and MME mixes converted audio down to stereo.
 - No x264/x265 or other GPL encoders: re-encoding uses the browser's own WebCodecs encoder.
 - Synthetic benchmark media is generated locally and git-ignored; no third-party media is in the repository.
+
+## 2026-12-05 re-check (what was verified, what is still open)
+
+Verified from package metadata in `web/node_modules` and `mme/core/Cargo.lock` + `~/.cargo/registry` manifests:
+
+| Package | Version | Declared licence (verified) |
+| --- | --- | --- |
+| mediabunny, @mediabunny/ac3, @mediabunny/dts, @mediabunny/truehd, @mediabunny/flac-encoder | 1.65.2 | MPL-2.0 (codec packages ship `licenses/ffmpeg/COPYING.LGPLv2.1`, flac-encoder `licenses/libflac/COPYING.Xiph`) |
+| jassub | 2.5.38 | LGPL-2.1-or-later AND (FTL OR GPL-2.0-or-later) AND MIT AND MIT-Modern-Variant AND ISC AND NTP AND Zlib AND BSL-1.0 |
+| wasm-bindgen (+ -macro, -macro-support, -shared) | 0.2.130 | MIT OR Apache-2.0 |
+| bumpalo 3.20.4, cfg-if 1.0.5, proc-macro2 1.0.107, quote 1.0.47, rustversion 1.0.23, syn 3.0.10 | | MIT OR Apache-2.0 |
+| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+
+Phase 5 added **no new dependency** (the downmix, planner, governor and subtitle code is MME's own, MIT).
+
+Checked in the production build (`web/dist`, 2026-12-05): the only "GPL" strings are the LGPL-2.1 licence text inside
+the libav.js loaders; no `rvfc-polyfill` code. The libav.js FFmpeg modules are separate `.wasm` files. **Note:** the
+mediabunny AC-3/DTS/TrueHD packages embed their FFmpeg (LGPL) WebAssembly *inside* their JavaScript chunk
+(`mediabunny-ac3-*.js` etc.), not as a separate `.wasm`; the chunk is still a separate, replaceable file loaded on
+demand, but replacing the LGPL part means replacing that whole MPL-2.0 chunk (both are unmodified upstream builds).
+
+What this audit can **not** confirm, and what an operator distributing Marquee/MME still has to do:
+
+- **FFmpeg configure flags** of the committed `mme/codecs/*` modules: the JSON configs and `build.sh` contain no
+  `--enable-gpl` / `--enable-nonfree` / `--enable-version3`, but the build directory (`mme/codecs/.build/`) is not in
+  the repository, so the binaries were not rebuilt or compared in this audit. Reproducing them with `build.sh`
+  (Emscripten; not run on this machine) is the way to verify.
+- **mediabunny's FFmpeg builds**: their configure flags are upstream's; their `licenses/ffmpeg` folder ships only the
+  LGPL text, which is consistent with an LGPL build but was not verified from the build scripts.
+- **Corresponding source (LGPL §6)**: the upstream source links and `mme/codecs/libav.js-mme.patch` are listed above.
+  The written offer must name a real contact of whoever distributes a build; MME's repository can't do that for them.
+- **Notices shown to users**: Marquee has **no "Open-source licences" page** yet (checked: no such view in
+  `web/src`). LGPL/MPL/BSD/Apache notices should be reachable from the app (e.g. serve this file and the upstream
+  licence texts under `/licenses/`). Open item for the UI work.
+- **libav.js wrapper licence** is taken from upstream source headers (ISC) in the first audit; not re-checked here.
 
 ## Notices
 

@@ -112,7 +112,7 @@ fn hlg_to_nits(e: vec3f) -> vec3f { // inverse OETF + OOTF for a 1000-nit displa
 // ITU-R BT.2390 EETF in the PQ domain: source peak -> target peak, knee where the curve starts to bend.
 fn bt2390(nits: f32, srcPeak: f32, dstPeak: f32) -> f32 {
   let pqS = pq_oetf1(srcPeak);
-  let e1 = pq_oetf1(nits) / pqS;
+  let e1 = min(pq_oetf1(nits) / pqS, 1.0); // above the mastering peak: treat as the peak (BT.2390 is defined on 0..1)
   let maxL = pq_oetf1(dstPeak) / pqS;
   let ks = 1.5 * maxL - 0.5;
   var e2 = e1;
@@ -182,7 +182,7 @@ vec3 hlg_to_nits(vec3 e) {
 }
 float bt2390(float nits, float srcPeak, float dstPeak) {
   float pqS = pq_oetf1(srcPeak);
-  float e1 = pq_oetf1(nits) / pqS;
+  float e1 = min(pq_oetf1(nits) / pqS, 1.0);
   float maxL = pq_oetf1(dstPeak) / pqS;
   float ks = 1.5 * maxL - 0.5;
   float e2 = e1;
@@ -208,3 +208,65 @@ vec3 srgb_oetf(vec3 l) {
   return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, 12.92 * c, vec3(lessThanEqual(c, vec3(0.0031308))));
 }
 `;
+
+// --- CPU reference of the shader maths (tests, and a fallback for single pixels) ------------------------------
+
+const PQ = { m1: 0.1593017578125, m2: 78.84375, c1: 0.8359375, c2: 18.8515625, c3: 18.6875 };
+const pqEotf = (e: number) => {
+  const ep = Math.pow(Math.max(e, 0), 1 / PQ.m2);
+  return 10000 * Math.pow(Math.max(ep - PQ.c1, 0) / (PQ.c2 - PQ.c3 * ep), 1 / PQ.m1);
+};
+const pqOetf = (l: number) => {
+  const y = Math.pow(Math.max(l, 0) / 10000, PQ.m1);
+  return Math.pow((PQ.c1 + PQ.c2 * y) / (1 + PQ.c3 * y), PQ.m2);
+};
+/** ITU-R BT.2390 EETF (same as the shaders). */
+export function bt2390(nits: number, srcPeak: number, dstPeak: number): number {
+  const pqS = pqOetf(srcPeak);
+  const e1 = Math.min(pqOetf(nits) / pqS, 1);
+  const maxL = pqOetf(dstPeak) / pqS;
+  const ks = 1.5 * maxL - 0.5;
+  let e2 = e1;
+  if (e1 > ks) {
+    const t = (e1 - ks) / (1 - ks);
+    const t2 = t * t;
+    const t3 = t2 * t;
+    e2 = (2 * t3 - 3 * t2 + 1) * ks + (t3 - 2 * t2 + t) * (1 - ks) + (-2 * t3 + 3 * t2) * maxL;
+  }
+  return pqEotf(Math.min(e2, 1) * pqS);
+}
+
+/** One pixel through the renderer's pipeline: normalised Y'CbCr (code / max code) → sRGB-encoded 0..1. */
+export function yuvToSrgbReference(yuv: [number, number, number], u: Float32Array): [number, number, number] {
+  const [y0, cb0, cr0] = yuv;
+  const y = (y0 - u[16]) * u[17];
+  const cb = (cb0 - 0.5) * u[18];
+  const cr = (cr0 - 0.5) * u[18];
+  const row = (o: number) => Math.min(1, Math.max(0, u[o] * y + u[o + 1] * cb + u[o + 2] * cr));
+  let rgb = [row(0), row(4), row(8)];
+  const transfer = u[12];
+  let lin: number[];
+  if (transfer > 1.5) {
+    const a = 0.17883277;
+    const b = 0.28466892;
+    const c = 0.55991073;
+    const s = rgb.map((e) => (e <= 0.5 ? (e * e) / 3 : (Math.exp((e - c) / a) + b) / 12));
+    const yl = 0.2627 * s[0] + 0.678 * s[1] + 0.0593 * s[2];
+    lin = s.map((v) => 1000 * v * Math.pow(Math.max(yl, 1e-6), 0.2));
+  } else if (transfer > 0.5) lin = rgb.map(pqEotf);
+  else lin = rgb.map((v) => Math.pow(v, 2.4));
+  if (transfer > 0.5) {
+    const m = Math.max(...lin);
+    const k = bt2390(m, u[13], u[14]) / Math.max(m, 1e-4) / 203;
+    lin = lin.map((v) => v * k);
+  }
+  if (u[15] > 0.5) {
+    const [r, g, bl] = lin;
+    lin = [1.6605 * r - 0.5876 * g - 0.0728 * bl, -0.1246 * r + 1.1329 * g - 0.0083 * bl, -0.0182 * r - 0.1006 * g + 1.1187 * bl];
+  }
+  rgb = lin.map((v) => {
+    const cc = Math.min(1, Math.max(0, v));
+    return cc <= 0.0031308 ? 12.92 * cc : 1.055 * Math.pow(cc, 1 / 2.4) - 0.055;
+  });
+  return rgb as [number, number, number];
+}

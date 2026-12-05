@@ -47,6 +47,11 @@ export interface LaneStats {
   queuedKB: number;
   done: boolean;
   running: boolean;
+  /** Film seconds produced per wall second while running (≥ 1 keeps up with playback; 0 = not measured). */
+  speed?: number;
+  /** Bytes held ahead of the playhead (appended + queued), MB, and the lane's hard cap. */
+  bytesAheadMB?: number;
+  capMB?: number;
 }
 
 export interface EngineStats {
@@ -63,4 +68,14 @@ export interface EngineStats {
   video: { width: number; height: number; fps: number; hdr: boolean };
   decode: import("./capabilities").DecodeCaps | null;
   workerMs: number;
+  /** Memory budget in use (MB) and the time window (s). */
+  budget?: { videoMB: number; audioMB: number; readCacheMB: number; minAhead: number; maxAhead: number };
+  /** Network throughput measured on range requests (FFmpeg path), and how many times faster than the stream. */
+  network?: { measuredMbps: number | null; headroom: number | null; readCachedMB: number };
+  /** Source layout of the converted audio track and which mixer made the stereo (null: copied, not converted). */
+  audioMix?: { layout: string; channels: number; impl: "wasm" | "js" } | null;
+  /** Re-encode path: decode rate vs the film's frame rate, output height, governor level. */
+  decodeRate?: { fps: number; contentFps: number; height: number; level: number } | null;
+  holesRefilled?: number;
+  paused?: boolean;
 }

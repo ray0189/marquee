@@ -9,6 +9,8 @@
 import type { Conversion, EncodedPacket, EncodedPacketSink, EncodedVideoPacketSource, Input, InputAudioTrack, InputVideoTrack, Output } from "mediabunny";
 import type { ToMain, ToWorker, LaneKind } from "./protocol";
 import type { LibavBackend } from "./libav-backend";
+import { loadCore } from "./core";
+import { stereoProcess } from "./downmix";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -22,6 +24,8 @@ let encoder: "aac" | "flac" | null = null;
 /** Bytes sent to the main thread but not yet appended, per lane. Production stops above this, so a fast network
  *  can't pile up hundreds of MB in the main thread's queue between pacing ticks. */
 let maxInflight = 8 * 1024 * 1024;
+/** How converted multichannel audio is mixed to stereo (preferences: limiter / normalise, LFE gain). */
+let downmix: { protect: "limiter" | "normalize" | "none"; lfe: number } = { protect: "limiter", lfe: 0 };
 
 interface LaneRun {
   gen: number;
@@ -72,13 +76,13 @@ function send(k: LaneKind, gen: number, data: Uint8Array, until: number) {
 
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e);
 
-async function open(src: string | Blob) {
+async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
   mb = await import("mediabunny");
   const t0 = performance.now();
   input = new mb.Input({
     source:
       typeof src === "string"
-        ? new mb.UrlSource(src, { parallelism: 6, maxCacheSize: 160 * 1024 * 1024, getRetryDelay: (n) => (n < 4 ? 0.6 * (n + 1) : null) })
+        ? new mb.UrlSource(src, { parallelism: 6, maxCacheSize: cacheBytes, getRetryDelay: (n) => (n < 4 ? 0.6 * (n + 1) : null) })
         : new mb.BlobSource(src),
     formats: mb.ALL_FORMATS,
   });
@@ -180,20 +184,36 @@ async function startAudio(gen: number, at: number, index: number, copy: boolean,
   const until = { v: at };
   const output = newOutput("audio", gen, until);
   const wanted = tracks[index];
+  // Converted sound is mixed to stereo by MME's own layout-aware mixer (downmix.ts / Rust core), not by
+  // mediabunny's, which keeps only the first two channels of 3.0/5.0/6.1/7.1 and so lost the dialogue.
+  if (!copy) await loadCore();
+  const process = copy
+    ? null
+    : stereoProcess(mb.AudioSample, {
+        codec: audioCodecs[index] ?? "",
+        ...downmix,
+        outFormat: encoder === "flac" ? "s16" : "f32-planar",
+        onLayout: (i) => post({ t: "audio-layout", ...i }),
+      });
   const conversion: Conversion = await mb.Conversion.init({
     input: input!,
     output,
     trim: { start: at },
     video: { discard: true },
     audio: (t: InputAudioTrack) =>
-      t === wanted ? (copy ? {} : { codec: encoder!, ...(encoder === "flac" ? { sampleFormat: "s16" as const } : {}), numberOfChannels: 2 }) : { discard: true },
+      t === wanted
+        ? copy
+          ? {}
+          : { codec: encoder!, ...(encoder === "flac" ? { sampleFormat: "s16" as const } : {}), process, processedNumberOfChannels: 2, forceTranscode: true }
+        : { discard: true },
     subtitle: { discard: true },
     showWarnings: false,
   } as never);
   trace(`audio conversion ready gen=${gen}`);
   if (!conversion.isValid) throw new Error("unsupported: audio conversion not possible in this browser");
-  if (!alive("audio", gen)) return void conversion.cancel().catch(() => undefined);
-  lanes.audio.stop = () => conversion.cancel().catch(() => undefined);
+  if (!alive("audio", gen)) return void conversion.cancel().catch(() => undefined).finally(() => process?.dispose());
+  // the mixer holds a small WASM object: free it with the lane
+  lanes.audio.stop = () => conversion.cancel().catch(() => undefined).finally(() => process?.dispose());
   let step = 2;
   let rel = 0;
   for (;;) {
@@ -206,6 +226,7 @@ async function startAudio(gen: number, at: number, index: number, copy: boolean,
     step = Math.min(20, step * 2);
     if ((conversion as unknown as { state: string }).state === "done" || rel > duration - at + 30) break;
   }
+  process?.dispose();
   if (!alive("audio", gen)) return;
   post({ t: "done", lane: "audio", gen });
 }
@@ -233,8 +254,9 @@ async function openLibav(m: Extract<ToWorker, { t: "open" }>) {
   input = null;
   const { LibavBackend } = await import("./libav-backend");
   try {
-    const { backend, probe } = await LibavBackend.open(m.src, { mb, post, gate, alive, send, trace }, { aacMse: !!m.aacMse, flacMse: !!m.flacMse, copyVideo: m.copyVideo ?? [] });
+    const { backend, probe } = await LibavBackend.open(m.src, { mb, post, gate, alive, send, trace }, { aacMse: !!m.aacMse, flacMse: !!m.flacMse, copyVideo: m.copyVideo ?? [], cacheBytes: m.cacheBytes, hw: m.hw, softwareOnly: m.softwareOnly, toneMap: m.toneMap });
     libavBackend = backend;
+    backend.setDownmix(downmix);
     post(probe, (probe.fonts ?? []) as Transferable[]);
   } catch (e) {
     post({ t: "probe", ok: false, reason: errMsg(e) });
@@ -272,7 +294,7 @@ async function reset() {
 let queue: Promise<void> = Promise.resolve();
 self.onmessage = (ev: MessageEvent<ToWorker>) => {
   const m = ev.data;
-  if (m.t === "pace" || m.t === "ack" || m.t === "fault" || m.t === "config") return void handle(m);
+  if (m.t === "pace" || m.t === "ack" || m.t === "fault" || m.t === "config" || m.t === "tune") return void handle(m);
   queue = queue.then(() => handle(m));
 };
 
@@ -285,7 +307,7 @@ async function handle(m: ToWorker) {
           libavBackend?.stop();
           await libavBackend?.dispose();
           libavBackend = null;
-          await open(m.src);
+          await open(m.src, m.cacheBytes);
         }
         break;
       case "prepare":
@@ -312,6 +334,8 @@ async function handle(m: ToWorker) {
       case "config":
         maxInflight = m.maxInflight;
         tracing = m.trace;
+        if (m.downmix) downmix = m.downmix;
+        libavBackend?.setDownmix(downmix);
         break;
       case "ack":
       case "pace": {
@@ -338,6 +362,9 @@ async function handle(m: ToWorker) {
         break;
       case "fault":
         faults[m.lane] = m.message;
+        break;
+      case "tune":
+        libavBackend?.tune(m.skipLoopFilter, m.height);
         break;
       case "warm":
         mb ??= await import("mediabunny");

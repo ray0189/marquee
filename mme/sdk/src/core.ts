@@ -23,3 +23,12 @@ export function loadCore(): Promise<MmeCore | null> {
 
 /** The core if it has finished loading (synchronous callers). */
 export const coreNow = () => loaded;
+
+/** Non-browser hosts (Node tests, tools): initialise the core from the WASM bytes synchronously. */
+export async function initCoreFromBytes(bytes: BufferSource): Promise<MmeCore> {
+  const m = await import("./wasm/mme_core");
+  m.initSync({ module: bytes });
+  loaded = m;
+  loading = Promise.resolve(m);
+  return m;
+}

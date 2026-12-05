@@ -9,7 +9,9 @@ use wasm_bindgen::prelude::*;
 
 pub mod bitstream;
 pub mod codec;
+pub mod downmix;
 pub mod gaps;
+pub mod governor;
 pub mod pgs;
 pub mod planner;
 pub mod recovery;

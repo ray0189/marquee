@@ -9,6 +9,8 @@
     "preview": "vite preview",
     "build:wasm": "cd ../mme/core && wasm-pack build --release --target web --out-dir ../sdk/src/wasm --out-name mme_core --no-pack && rm -f ../sdk/src/wasm/.gitignore",
     "test:core": "cd ../mme/core && cargo test",
+    "typecheck:mme": "tsc -p tsconfig.mme.json --noEmit",
+    "test:mme": "node ../mme/sdk/test/run.mjs",
     "build:bench": "MME_BENCH=1 vite build",
     "test": "vitest run"
   },

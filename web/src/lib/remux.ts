@@ -10,6 +10,9 @@
 import type { Conversion, Input, InputAudioTrack } from "mediabunny";
 import { isManagedMse, msConstructor } from "./device";
 import { mmeEnabled } from "@marquee/mme/flags";
+import { loadCore } from "@marquee/mme/core";
+import { stereoProcess } from "@marquee/mme/downmix";
+import { downmixSettings } from "@marquee/mme/preferences";
 
 export class RemuxUnsupported extends Error {}
 
@@ -296,6 +299,8 @@ export class RemuxSession {
     l.sb.timestampOffset = start;
     l.done = false;
     l.until = 0;
+    l.base = start;
+    l.chunks = [];
   }
 
   private async begin(at: number) {
@@ -347,6 +352,10 @@ export class RemuxSession {
       target: new mb.StreamTarget(new WritableStream({ write: (chunk) => this.push(l, gen, chunk.data) }), { chunked: false }),
     });
     const wanted = audio ? this.tracks[audio.index] : null;
+    // Stereo via MME's layout-aware mixer (BS.775: centre and surrounds at -3 dB, limiter). mediabunny's own mixer
+    // kept only the first two channels of 3.0/5.0/6.1/7.1 tracks, so their dialogue (centre channel) was lost.
+    if (audio && !audio.copy) await loadCore().catch(() => null); // WASM mixer if it loads, else the identical TS one
+    const process = audio && !audio.copy ? stereoProcess(mb.AudioSample, { codec: audio.codec, ...downmixSettings(), outFormat: audio.out === "flac" ? "s16" : "f32-planar" }) : undefined;
     const audioCfg = (t: InputAudioTrack) =>
       wanted && t === wanted
         ? audio!.copy
@@ -356,7 +365,8 @@ export class RemuxSession {
               ...(audio!.out === "flac" ? { sampleFormat: "s16" as const } : {}),
               // Converted sound is always mixed down to stereo: Safari's encoder put 5.1 out of one speaker, and
               // browser AAC encoders take at most 5.1 anyway. Stereo plays correctly everywhere.
-              numberOfChannels: 2,
+              process,
+              processedNumberOfChannels: 2,
             }
         : { discard: true };
     const conversion = await mb.Conversion.init({
@@ -430,7 +440,7 @@ export class RemuxSession {
         if (p.type === "key" && p !== first && p.timestamp > base) firstGop = false;
         if (n++ % 24 === 0) {
           // Pace: stop while enough is buffered, or while running more than 30 s ahead of the audio lane.
-          while (!this.dead && gen === l.gen && (this.laneAhead(l) > this.aheadTarget(l) || (audioLane && !audioLane.done && l.until > audioLane.until + 30))) await sleep(300);
+          while (!this.dead && gen === l.gen && (this.laneAhead(l) > this.aheadTarget(l) || this.overCap(l) || (audioLane && !audioLane.done && l.until > audioLane.until + 30))) await sleep(300);
           if (this.dead || gen !== l.gen) return;
         }
         await source.add(p.clone({ timestamp: p.timestamp - base }), n === 1 ? meta : undefined);
@@ -453,9 +463,27 @@ export class RemuxSession {
     }
   }
 
+  /** Seconds to keep ahead: what the lane's share of the memory budget holds at its bitrate, 20 s .. 10 min.
+   *  (The 60 s floor used to apply even when 60 s didn't fit: a 4K remux at 10 MB/s then aimed at 600 MB, far past
+   *  Chrome's ~150 MB cap, and lived in QuotaExceeded retries and browser evictions: buffering on fast links.) */
   private aheadTarget(l: Lane): number {
     if (!l.rate) return BUFFER_MIN;
-    return Math.max(20, Math.min(BUFFER_MAX, Math.max(BUFFER_MIN, MEM_BUDGET / l.rate)) * l.squeeze);
+    const share = l.kind === "audio" ? 0.1 : 0.9;
+    return Math.max(20, Math.min(BUFFER_MAX, (MEM_BUDGET * share) / l.rate) * l.squeeze);
+  }
+
+  /** Bytes appended ahead of the playhead on this lane (holes included: memory, not playability). */
+  private bytesAhead(l: Lane): number {
+    const t = this.video?.currentTime ?? 0;
+    l.chunks = l.chunks.filter((c) => c.until > t - 60);
+    return l.chunks.reduce((n, c) => (c.until > t ? n + c.bytes : n), 0);
+  }
+
+  /** Over this lane's hard byte cap (its share of the budget, less room for two fragments)? */
+  private overCap(l: Lane): boolean {
+    const share = l.kind === "audio" ? 0.1 : 0.9;
+    const cap = Math.max((l.kind === "audio" ? 2 : 16) * 1024 * 1024, MEM_BUDGET * share * l.squeeze - 2 * l.maxChunk);
+    return this.bytesAhead(l) > cap;
   }
 
   /** Convert in growing steps, pausing while enough is buffered ahead of the playhead. */
@@ -465,7 +493,7 @@ export class RemuxSession {
       let step = 2;
       for (;;) {
         if (this.dead || gen !== l.gen) return;
-        if (this.laneAhead(l) > this.aheadTarget(l)) {
+        if (this.laneAhead(l) > this.aheadTarget(l) || this.overCap(l)) {
           await sleep(400);
           continue;
         }
@@ -491,7 +519,13 @@ export class RemuxSession {
   private push(l: Lane, gen: number, data: Uint8Array): Promise<void> {
     if (gen !== l.gen || this.dead) return Promise.resolve();
     const copy = new Uint8Array(data); // the muxer may reuse its buffer
-    l.chain = l.chain.then(() => (gen === l.gen && !this.dead ? this.append(l, copy) : undefined));
+    const until = l.base + l.until;
+    l.chain = l.chain.then(async () => {
+      if (gen !== l.gen || this.dead) return;
+      await this.append(l, copy);
+      l.chunks.push({ until, bytes: copy.byteLength });
+      l.maxChunk = Math.max(l.maxChunk, copy.byteLength);
+    });
     return l.chain;
   }
 
@@ -590,6 +624,10 @@ class Lane {
   rate = 0; // bytes per second of film, measured as it converts
   squeeze = 1; // shrinks when the browser refuses more data (its memory cap), recovers slowly
   until = 0; // seconds converted since this lane's start
+  base = 0; // film time the lane started at
+  /** Appended chunks (film time reached, bytes): exact bytes held ahead of the playhead. */
+  chunks: { until: number; bytes: number }[] = [];
+  maxChunk = 0;
   done = false;
   stop: (() => Promise<void>) | null = null; // the video lane's own copy pipeline (no Conversion)
   constructor(readonly kind: "av" | "video" | "audio") {}

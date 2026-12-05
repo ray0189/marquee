@@ -1,0 +1,12 @@
+{
+  "//": "Type-checks the standalone MME SDK (../mme/sdk) with this app's node_modules, so the SDK needs no second install. Run: npm run typecheck:mme",
+  "extends": "../mme/sdk/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "mediabunny": ["./node_modules/mediabunny"],
+      "@mediabunny/*": ["./node_modules/@mediabunny/*"],
+      "jassub": ["./node_modules/jassub"]
+    }
+  },
+  "include": ["../mme/sdk/src"]
+}

@@ -53,8 +53,11 @@ export function secondsToI64(t: number): [number, number] {
   return [us - hi * 4294967296, hi];
 }
 
+/** WebCodecs pixel formats, including the high-bit-depth ones newer browsers accept (not yet in every TS DOM lib). */
+export type PixelFormat = VideoPixelFormat | "I420P10" | "I422P10" | "I444P10" | "I420P12";
+
 /** FFmpeg AVPixelFormat values (FFmpeg 9.0) -> WebCodecs VideoPixelFormat, and whether it is full range. */
-export const PIX_FMT: Record<number, { format: VideoPixelFormat; full?: boolean; depth: 8 | 10 | 12; chroma: [number, number] }> = {
+export const PIX_FMT: Record<number, { format: PixelFormat; full?: boolean; depth: 8 | 10 | 12; chroma: [number, number] }> = {
   0: { format: "I420", depth: 8, chroma: [1, 1] }, // yuv420p
   12: { format: "I420", full: true, depth: 8, chroma: [1, 1] }, // yuvj420p
   4: { format: "I422", depth: 8, chroma: [1, 0] }, // yuv422p

@@ -1,6 +1,6 @@
 # Marquee Media Engine changelog
 
-Private alpha. Not for publication until explicitly approved.
+Alpha, developed in the public Marquee repository. Not published to npm.
 
 ## v0.1.0-alpha.1 · 2026-11-29
 
@@ -30,7 +30,26 @@ First private alpha. The engine is **off by default** (turn it on with `?mme=1` 
 - Start-up on 4K files with AC-3 audio is about 100 ms slower than the legacy remux.
 - Seeking in files whose key frames are far apart (2 s and more) takes about 650 ms on both remux engines.
 
-## Unreleased (alpha.2 work, private)
+## Unreleased (Phase 5)
+
+### Fixed
+- **Dialogue missing on some films**: converted 3.0 / 5.0 / 6.1 / 7.1 audio lost its centre channel (mediabunny's
+  mixer kept only channels 0-1 for those counts). New BS.775 downmix with a peak limiter on every path (fast path,
+  FFmpeg path, legacy remux). Regression test included.
+- Buffering on fast links: FFmpeg path read 1 MiB at a time with no read-ahead (now 2 MiB × 4 in parallel, cancellable);
+  legacy remux aimed 4K buffers far past Chrome's quota (time target now bounded by the memory budget, byte caps).
+- HDR tone mapping: values above the mastering peak were mapped back to the source peak (BT.2390 input clamped).
+- Anamorphic sources on the software-decode path keep their display aspect.
+- Decoders, mixers and GPU resources of the FFmpeg path are released when a run fails, not only when it ends.
+
+### Added
+- Rust core: `downmix`, `MemoryBudget` (device class × deviceMemory × preference), planner hysteresis / long-pause /
+  seek-aware estimates / speed, `hole_ahead`, `DecodeGovernor` (60 tests).
+- SDK: typed `preferences` (engine, buffering, hardware/software decode, HDR→SDR, downmix, diagnostics; server
+  defaults; `?mme` overrides kept), `getCapabilityProfile()`, `SubtitleController` + `pickSubtitleTrack`,
+  `getPlaybackStats()`, Node test suite (`npm run test:mme`), runnable SDK typecheck (`npm run typecheck:mme`).
+
+## alpha.2 work
 
 - Framework-independent SDK (`mme/sdk`, `@marquee/mme`); app consumes it via alias.
 - FFmpeg backend (libav.js, 4 on-demand LGPL modules): plays AVI, VOB/MPEG-PS, MPEG-TS, WMV/ASF, FLV, RM; MPEG-1/2,
