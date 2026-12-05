@@ -30,6 +30,8 @@ const OUT_CPS = { aac: "mp4a.40.2", flac: "flac" } as const;
 const BEHIND_BYTES = 15 * 1024 * 1024;
 const TICK_MS = 250;
 const STALL_MS = 12000;
+/** Seconds of buffer kept before a seek target (see resetBuffer). */
+const KEEP_BEHIND_S = 60;
 /** A hole this close ahead of the playhead, with data after it, is re-fetched (the browser evicted mid-buffer). */
 const HOLE_HORIZON = 30;
 const msTypeOk = (t: string) => !!msConstructor()?.isTypeSupported(t);
@@ -470,7 +472,7 @@ export class MmeSession implements EngineSession {
           const at = this.wantAt;
           this.wantAt = null;
           if (this.buffered(at)) continue;
-          await this.restart(at);
+          await this.restart(at, true);
         }
       } catch (e) {
         this.fail(e);
@@ -669,11 +671,12 @@ export class MmeSession implements EngineSession {
     return `audio/mp4; codecs="${a.copy ? this.cps[a.index] || "mp4a.40.2" : OUT_CPS[a.out!]}"`;
   }
 
-  private async restart(at: number) {
+  /** `keepBehind` (seeks): keep what's buffered in the minute before `at`, so stepping back after a jump is instant. */
+  private async restart(at: number, keepBehind = false) {
     this.planner.on_seek();
     for (const l of this.lanes) this.stopLane(l);
     for (const l of this.lanes) await l.chain.catch(() => undefined);
-    await this.begin(at);
+    await this.begin(at, keepBehind && this.backend !== "libav");
   }
 
   private stopLane(l: Lane) {
@@ -681,11 +684,17 @@ export class MmeSession implements EngineSession {
     this.post({ t: "stop", lane: l.kind });
   }
 
-  private async resetBuffer(l: Lane, start: number) {
+  private async resetBuffer(l: Lane, start: number, keepBehind = false) {
     const mime = this.mimeFor(l.kind);
     await this.idle(l);
     if (this.mse.readyState === "open") l.sb!.abort();
-    await this.removeRange(l, 0, Infinity);
+    // From `start` on is fetched again; the minute before it can stay (seeking back into it needs no download).
+    // Nothing further back, and nothing ahead: data ahead would count against the lane's byte budget.
+    const keepFrom = keepBehind ? Math.max(0, start - KEEP_BEHIND_S) : Infinity;
+    if (keepFrom < start) {
+      await this.removeRange(l, start, Infinity);
+      if (keepFrom > 0) await this.removeRange(l, 0, keepFrom);
+    } else await this.removeRange(l, 0, Infinity);
     // A buffer trim queued by timeupdate can start in the same turn as our "updateend": wait until it's really idle
     // (checked and acted on without yielding), or changeType throws InvalidStateError.
     while (l.sb!.updating) await this.idle(l);
@@ -699,12 +708,12 @@ export class MmeSession implements EngineSession {
     l.done = false;
     l.until = start;
     l.obsUntil = 0;
-    l.chunks = [];
+    l.chunks = keepFrom < start ? l.chunks.filter((c) => c.until > keepFrom && c.until <= start) : [];
     l.speedFrom = start;
     l.speedWall = 0;
   }
 
-  private async begin(at: number) {
+  private async begin(at: number, keepBehind = false) {
     if (this.dead || this.opening) return;
     this.opening = true;
     try {
@@ -718,7 +727,7 @@ export class MmeSession implements EngineSession {
         }
         this.mse.duration = this.duration;
       }
-      for (const l of this.lanes) await this.resetBuffer(l, start);
+      for (const l of this.lanes) await this.resetBuffer(l, start, keepBehind);
       this.pendingSeek = start > 0.5 ? start : null;
       this.lastTrim = 0;
       for (const l of this.lanes) this.startLane(l, start);

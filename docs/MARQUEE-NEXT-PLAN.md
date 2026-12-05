@@ -226,6 +226,8 @@ Verified:
   DV (record added to the sample entry, profile 5 as dvh1); profile 5 elsewhere goes to the conversion. The plan and
   the server ranking no longer send "DV"-only names to TorBox when the engine can decide; the conversion is warmed
   only for DV-only names. Diagnostics show the Dolby Vision mode.
+- Seeks keep the minute buffered before the target (nothing ahead, so the byte budget is unaffected): stepping back
+  after a jump plays from memory, 1.15 s → 0.1 s locally.
 - Fixed: buffer reset raced a timeupdate trim (InvalidStateError on changeType after a seek).
 
 Not yet done / not verified:
