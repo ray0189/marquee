@@ -18,6 +18,7 @@ import { isManagedMse, msConstructor, mseEngineSupported } from "./platform";
 import { probeDecode, reportThroughput, type DecodeCaps } from "./capabilities";
 import { loadCore, type MmeCore } from "./core";
 import { diagEnabled, MME_VERSION } from "./flags";
+import type { CacheStats } from "./disk-cache";
 import { bufferScale, downmixSettings, getPreferences, hardwareHint } from "./preferences";
 import type { LaneKind, ProbeSubtitle, ToMain, ToWorker } from "./protocol";
 import type { EngineSession, EngineStats, MmeAudio, TrackInfo } from "./types";
@@ -57,6 +58,22 @@ export const videoReserve = (cls: number, memGb: number, scale: number): number 
   if (cls !== 2 || mem < 8) return 0;
   return Math.round(320 * Math.min(Math.max(scale || 1, 0.5), 1.6)) * 1048576;
 };
+/**
+ * Disk read-ahead (OPFS) per device: desktops 2 GB (several minutes of a 4K remux), TVs 1 GB, tablets 512 MB, phones
+ * none (battery, and storage the OS reclaims under pressure). Never more than 30% of the space this site may use, and
+ * scaled by the buffering preference ("data saver" halves it).
+ */
+export async function diskBudget(cls: number, scale: number): Promise<number> {
+  const base = cls === 2 ? 2048 : cls === 3 ? 1024 : cls === 1 ? 512 : 0;
+  if (!base || typeof navigator === "undefined" || !navigator.storage?.estimate) return 0;
+  try {
+    const e = await navigator.storage.estimate();
+    const room = (e.quota ?? 0) - (e.usage ?? 0);
+    return Math.max(0, Math.floor(Math.min(base * 1048576 * Math.min(Math.max(scale || 1, 0.5), 1.5), room * 0.3)));
+  } catch {
+    return 0;
+  }
+}
 const deviceMemory = (): number => (typeof navigator !== "undefined" ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 0 : 0);
 
 class Lane {
@@ -165,6 +182,9 @@ export class MmeSession implements EngineSession {
   private governor: InstanceType<MmeCore["DecodeGovernor"]> | null = null;
   private netBps = 0;
   private readCacheBytes = 0;
+  /** Disk read-ahead: last report from the worker, and whether it's currently allowed to run. */
+  private diskStats: CacheStats | null = null;
+  private diskRun = true;
   private prefs = getPreferences();
 
   get appended() {
@@ -250,7 +270,7 @@ export class MmeSession implements EngineSession {
     // decode its video, FFmpeg takes over: other containers, and video decoded + re-encoded on the device.
     let p: ToMain = this.forceLibav
       ? { t: "probe", ok: false, reason: "FFmpeg backend requested" }
-      : ((await this.ask({ t: "open", src: this.source, cacheBytes: this.budget.cache_bytes }, "probe").catch((e) => ({ t: "probe", ok: false, reason: String((e as Error)?.message ?? e) }))) as ToMain);
+      : ((await this.ask({ t: "open", src: this.source, cacheBytes: this.budget.cache_bytes, diskCacheBytes: await diskBudget(deviceClass(), bufferScale(this.prefs)) }, "probe").catch((e) => ({ t: "probe", ok: false, reason: String((e as Error)?.message ?? e) }))) as ToMain);
     // HDR on an SDR display with hdrToSdr = "always": tone map on the device instead of trusting the browser.
     const hdrDisplay = typeof matchMedia !== "undefined" && matchMedia("(dynamic-range: high)").matches;
     const toneHere = p.t === "probe" && p.ok && p.hdr && !hdrDisplay && this.prefs.hdrToSdr === "always";
@@ -381,6 +401,7 @@ export class MmeSession implements EngineSession {
     if (m.t === "decode-rate") return void this.onDecodeRate(m);
     if (m.t === "fps") return void (this.info.fps = m.fps);
     if (m.t === "trace") return void console.debug("[mme worker]", m.msg);
+    if (m.t === "cache") return void (this.diskStats = m.stats);
     if (m.t === "sub") {
       const e = { track: m.track, start: m.start, end: m.end, text: m.text, data: new Uint8Array(m.data) };
       const log = this.subtitleLog.get(m.track) ?? [];
@@ -567,6 +588,12 @@ export class MmeSession implements EngineSession {
     const pausedSecs = this.pausedSince ? (now - this.pausedSince) / 1000 : 0;
     const [vl, al] = [this.laneOf("video"), this.laneOf("audio")];
     const t = v.currentTime;
+    // Disk read-ahead: not for a film left paused over ten minutes, nor when the OS asked us to stop streaming.
+    const diskRun = pausedSecs <= 600 && this.osStreaming !== false;
+    if (diskRun !== this.diskRun) {
+      this.diskRun = diskRun;
+      this.post({ t: "prefetch", run: diskRun });
+    }
     // Ran dry while playing: refill a few seconds before resuming instead of stuttering on every fragment.
     const vlane = this.laneOf("video");
     if (vlane && this.resumed && !vlane.gate && !v.paused && !v.seeking && !v.ended && v.readyState < 3 && !this.buffered(t + 0.3)) {
@@ -1042,6 +1069,9 @@ export class MmeSession implements EngineSession {
       decode: this.decode,
       workerMs: this.info.workerMs,
       budget: { videoMB: this.mseVideoCap / MB, reserveMB: this.reserveBytes / MB, audioMB: this.budget.audio_bytes / MB, readCacheMB: this.budget.cache_bytes / MB, minAhead: this.budget.min_ahead, maxAhead: this.budget.max_ahead },
+      disk: this.diskStats
+        ? { capacityMB: this.diskStats.capacity / MB, storedMB: this.diskStats.stored / MB, aheadMB: this.diskStats.ahead / MB, downloadedMB: this.diskStats.netBytes / MB, fromDiskMB: this.diskStats.diskBytes / MB, active: this.diskStats.active }
+        : null,
       network: { measuredMbps: this.netBps ? this.netBps / 1e6 : null, headroom: headroom || null, readCachedMB: this.readCacheBytes / MB },
       audioMix: this.audioLayout,
       openPhases: this.openPhases,

@@ -94,6 +94,14 @@ export function collect(i: DiagInput): DiagRow[] {
     ? ` (video ${ps.bufferedSeconds.video?.toFixed(0) ?? "?"} s · audio ${ps.bufferedSeconds.audio?.toFixed(0) ?? "?"} s)`
     : "";
   add("Buffered ahead", ahead != null ? `${ahead.toFixed(0)} s${per}` : null);
+  // Engine memory reserve and disk read-ahead: the cushion beyond the browser's own buffer.
+  const reserve = lanes.reduce((s, l) => s + ((l as { reserveMB?: number }).reserveMB ?? 0), 0);
+  const disk = (st as { disk?: { capacityMB: number; aheadMB: number; storedMB: number; active: boolean } | null } | null)?.disk;
+  if (reserve > 1 || disk)
+    add(
+      "Extra buffer",
+      [reserve > 1 && `${reserve.toFixed(0)} MB in memory`, disk && `${disk.aheadMB.toFixed(0)} MB ahead on disk (${disk.storedMB.toFixed(0)} of ${disk.capacityMB.toFixed(0)} MB used${disk.active ? ", filling" : ""})`].filter(Boolean).join(" · "),
+    );
   const f = frameCounts(v);
   add("Dropped frames", f ? `${f.dropped} of ${f.total}${f.total ? ` (${((f.dropped / f.total) * 100).toFixed(1)}%)` : ""}` : null);
   const dec = st?.transcode ? `${st.transcode.decoder} decode (${st.transcode.from})` : st?.decode ? `hardware: ${st.decode.hardware}${st.decode.smooth ? ", smooth" : ""}` : i.mode === "remux" || i.mode === "direct" || i.mode === "hls" ? "browser built-in" : null;

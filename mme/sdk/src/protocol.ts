@@ -32,6 +32,8 @@ export type ToWorker =
       copyVideo?: string[];
       /** Read cache for the network reader (bytes; from the device's memory budget). */
       cacheBytes?: number;
+      /** Read-ahead on the local disk (OPFS), bytes; 0 or absent = off. */
+      diskCacheBytes?: number;
       /** WebCodecs hint for the re-encode path. */
       hw?: "prefer-hardware" | "prefer-software";
       /** Don't use WebCodecs decoding: FFmpeg software only (preference softwareDecode = "always"). */
@@ -41,6 +43,8 @@ export type ToWorker =
     }
   /** Software-decode governor step: applied from the next run (the session restarts the lanes right after). */
   | { t: "tune"; skipLoopFilter: string; height: number }
+  /** Disk read-ahead allowed (paused a long time, or the OS asked to stop streaming: false). */
+  | { t: "prefetch"; run: boolean }
   | { t: "prepare"; copyable: boolean[]; aacMse: boolean; flacMse: boolean }
   | { t: "start"; lane: "video"; gen: number; at: number; dovi?: "box" | "dvh1" }
   | { t: "start"; lane: "audio"; gen: number; at: number; audioIndex: number; copy: boolean; duration: number }
@@ -96,5 +100,7 @@ export type ToMain =
   /** Network throughput measured by the FFmpeg path's range reader (bits per second) and its cache use. */
   | { t: "net"; bps: number; cachedBytes: number }
   | { t: "trace"; msg: string }
+  /** Disk read-ahead state, every 2 s while it exists. */
+  | { t: "cache"; stats: import("./disk-cache").CacheStats }
   | { t: "sub"; track: number; start: number; end: number; data: ArrayBuffer; text?: string } // worker trace lines (shown with ?mme_diag=1)
   | { t: "error"; lane: LaneKind | null; gen: number; message: string };

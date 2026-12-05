@@ -27,8 +27,7 @@ Worker.prototype.postMessage = function (this: Worker, m: unknown, ...rest: unkn
 
 (async () => {
   const v = document.createElement("video");
-  v.muted = !q.get("audible"); // &audible=1: volume 0 but not muted (background tabs pause muted video)
-  if (q.get("audible")) v.volume = 0;
+  v.muted = true;
   v.playsInline = true;
   document.body.appendChild(v);
   const t0 = performance.now();
@@ -42,6 +41,9 @@ Worker.prototype.postMessage = function (this: Worker, m: unknown, ...rest: unkn
   const ok = await frame(v, 60000);
   const first = Math.round(performance.now() - t0);
   await new Promise((r) => setTimeout(r, 1500));
+  // &pre=<s>: play that long before the seeks (seeking back into what was downloaded).
+  const pre = Number(q.get("pre") ?? 0);
+  if (pre > 0) await new Promise((r) => setTimeout(r, pre * 1000));
   const seeks: Record<string, number> = {};
   for (const target of (q.get("seek") ?? "").split(",").filter(Boolean).map(Number)) {
     const t1 = performance.now();
@@ -76,9 +78,22 @@ Worker.prototype.postMessage = function (this: Worker, m: unknown, ...rest: unkn
   const played = +(v.currentTime - fromT).toFixed(1);
   const st = s.stats?.() as { openPhases?: Record<string, number>; audioMix?: unknown } | undefined;
   const res = { ok, open, firstFrame: first, at, seeks, played, stalls, stallMs: Math.round(stallMs), videoStarts: starts, phases: st?.openPhases, audioMix: st?.audioMix, video: (st as { video?: unknown } | undefined)?.video, audio: s.audios.map((a) => `${a.codec}${a.copy ? "" : "→" + a.out}`), lanes: (st as { lanes?: unknown } | undefined)?.lanes, budget: (st as { budget?: unknown } | undefined)?.budget };
+  const mem = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+  Object.assign(res, { disk: (st as { disk?: unknown } | undefined)?.disk ?? null, heapMB: mem ? Math.round(mem.usedJSHeapSize / 1048576) : null });
+  s.destroy();
+  // Cache cleanup: what's left in the disk cache's folder a moment after the session ended.
+  await new Promise((r) => setTimeout(r, 1500));
+  let left: number | null = null;
+  try {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("mme-cache");
+    left = 0;
+    for await (const _ of (dir as FileSystemDirectoryHandle & { keys(): AsyncIterable<string> }).keys()) left++;
+  } catch {
+    /* no folder: nothing was ever cached */
+  }
+  Object.assign(res, { cacheFilesLeft: left });
   (window as unknown as { __res: unknown }).__res = res;
   out.textContent = JSON.stringify(res, null, 1);
-  s.destroy();
 })().catch((e) => {
   (window as unknown as { __res: unknown }).__res = { error: String(e) };
   out.textContent = String(e);

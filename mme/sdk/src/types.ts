@@ -73,6 +73,8 @@ export interface EngineStats {
   /** Memory budget in use (MB) and the time window (s). */
   budget?: { videoMB: number; reserveMB?: number; audioMB: number; readCacheMB: number; minAhead: number; maxAhead: number };
   /** Network throughput measured on range requests (FFmpeg path), and how many times faster than the stream. */
+  /** Disk read-ahead (OPFS): capacity, held, held past the reader, downloaded, served from disk (MB). */
+  disk?: { capacityMB: number; storedMB: number; aheadMB: number; downloadedMB: number; fromDiskMB: number; active: boolean } | null;
   network?: { measuredMbps: number | null; headroom: number | null; readCachedMB: number };
   /** Source layout of the converted audio track and which mixer made the stereo (null: copied, not converted). */
   audioMix?: { layout: string; channels: number; impl: "wasm" | "js" } | null;

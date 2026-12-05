@@ -254,11 +254,41 @@ Verified:
   Local, 1080p TrueHD, whole link capped at 24 Mbit/s (~1.35x the film), far seek then 40 s: before 3.2 s to resume
   then 2 stalls (2.5 s); after 6.2 s to resume, 0 stalls, first frame unchanged (2.4 s).
 
+- Disk read-ahead (OPFS, `mme/sdk/src/disk-cache.ts`): a 4 MiB block pool in one OPFS file under the demuxer's
+  reader. One connection downloads the file ahead of where the demuxer reads (runs of up to 32 MB) and keeps it on
+  disk; the demuxer's reads are answered from disk, or from a block still arriving. Reads the demuxer is waiting on go
+  first (newest first; a read left open from before a seek comes last and no longer steers the read-ahead), so
+  there is never more than one download competing for the link. Budget: desktops 2 GB, TVs 1 GB, tablets 512 MB,
+  phones off; at most 30% of the space the browser grants the site; halved by "data saver". Paused after ten minutes
+  paused, and when ManagedMediaSource says to stop streaming. Each session's file is deleted when it ends; files left
+  by a crashed tab are deleted by the next session (Web Locks show which are in use). Diagnostics: "Extra buffer"
+  row. The probe's downloaded-bytes figure now counts bytes received (it summed Content-Length of open ranges).
+  Local benchmarks (Chrome in the app's browser pane, M-series Mac, local server with a shared link cap and 150 ms
+  per request; before = 257f2e2, after = this change):
+  | file / link | measure | before | after |
+  | --- | --- | --- | --- |
+  | 4K HEVC 10-bit HDR, 44 Mbit/s, 60 Mbit/s link | first frame | 1.48 s | 1.50–1.53 s |
+  | | far seek (150 s, then 100 s) | 9.5–9.9 s | 7.3–7.7 s |
+  | | back to 20 s after watching 60 s then jumping to 150 s | 10.4 s | 1.0–1.1 s (from disk; 7.5 s when the cache was smaller than the gap) |
+  | | stalls over 30 s after the seeks (page visible) | 0 | 0 |
+  | | buffered ahead after that | 10 s | 20 s + 180–236 MB on disk |
+  | | JS heap at the end (reserve included) | 8 MB | 230–300 MB |
+  | 1080p H.264 + TrueHD 7.1, 18 Mbit/s, 24 Mbit/s link | first frame | 2.36 s | 2.53 s |
+  | | far seek (250 s) | 6.2 s | 3.0 s |
+  | | downloaded for the same run | 159 MB | 150 MB |
+  Cache cleanup: 0 files left in every run.
+
 Not yet done / not verified:
 - Safari/iPadOS still untested on a device: the iOS 27 simulator's Safari would not open pages in this session.
   Real Dolby Vision output needs Apple hardware with a DV display; only unit-tested (record parsing, sample entry).
 - Live re-test of the episode-jump fix (watch to the end).
 - 4K reserve not yet measured on the live server (only locally at 1080p).
+- Disk read-ahead: measured locally only (not on the live server or behind Cloudflare); not on Safari/iPad (OPFS sync
+  access needs Safari 16.4+); CPU use not measured; sustained-playback figures only from runs while the page was
+  visible (a hidden page pauses muted video). In the app's browser pane the site's storage quota was small, so the
+  cache got 330–440 MB instead of 2 GB. The in-memory reserve is still a fixed 320 MB on desktops, not adapted.
+- From the brief, not done in this round: more codecs/subtitles through the FFmpeg path, automatic source switching
+  changes, Safari/iPhone device testing.
 - Real provider accounts beyond TorBox; Safari/Firefox; mobile devices (the iOS Simulator panel would not attach in this session).
 - The changes above are unit-tested and type-checked, not yet measured on the real iPad/server.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

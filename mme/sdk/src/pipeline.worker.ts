@@ -14,6 +14,7 @@ import type { ToMain, ToWorker, LaneKind } from "./protocol";
 import type { LibavBackend } from "./libav-backend";
 import { loadCore } from "./core";
 import { stereoProcess } from "./downmix";
+import { countBody, openDiskCache, type ReadAheadCache } from "./disk-cache";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -80,15 +81,22 @@ function send(k: LaneKind, gen: number, data: Uint8Array, until: number) {
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e);
 
 /** Range requests made by the main demuxer (count, bytes received): open-time diagnostics. */
-const net = { requests: 0, bytes: 0 };
+const net = { requests: 0, bytes: 0, size: -1 };
+/** Network fetch that counts requests and the bytes actually received (not the Content-Length of an open range). */
 const countingFetch: typeof fetch = async (input, init) => {
   net.requests++;
   const res = await fetch(input, init);
-  net.bytes += Number(res.headers.get("content-length") || 0);
-  return res;
+  if (net.size < 0 && res.status === 206) net.size = Number(/\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "")?.[1] ?? -1);
+  return countBody(res, (n) => (net.bytes += n));
 };
 
-async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
+/** Read-ahead on the local disk under the demuxer (see disk-cache.ts); null where unavailable or turned off. */
+let disk: ReadAheadCache | null = null;
+let diskTimer = 0;
+let diskRun = true;
+let openGen = 0; // a disk cache that opens after its file was closed (or replaced) is thrown away
+
+async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024, diskBytes = 0) {
   const tImport = performance.now();
   mb = await import("mediabunny");
   const t0 = performance.now();
@@ -96,13 +104,25 @@ async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
   const mark = (k: string, from: number) => (phases[k] = Math.round(performance.now() - from));
   net.requests = 0;
   net.bytes = 0;
+  net.size = -1;
   dovi = null;
+  // The disk cache opens alongside the probe (OPFS takes a few ms): reads go straight to the network until it's ready.
+  const gen = ++openGen;
+  if (typeof src === "string" && diskBytes > 0)
+    void openDiskCache(src, diskBytes, countingFetch).then((c) => {
+      if (!c) return;
+      if (gen !== openGen) return c.close(); // the file was closed meanwhile
+      disk = c;
+      if (net.size > 0) c.size = net.size;
+      c.setActive(diskRun);
+      diskTimer = self.setInterval(() => disk && post({ t: "cache", stats: disk.report() }), 2000);
+    });
   // The Dolby Vision record isn't exposed by the demuxer: read it from the file's first 256 KB, alongside the probe.
   const head = (typeof src === "string" ? countingFetch(src, { headers: { Range: "bytes=0-262143" } }).then((r) => (r.status === 206 ? r.arrayBuffer() : (void r.body?.cancel(), null))) : src.slice(0, 262144).arrayBuffer()).catch(() => null);
   input = new mb.Input({
     source:
       typeof src === "string"
-        ? new mb.UrlSource(src, { parallelism: 6, maxCacheSize: cacheBytes, fetchFn: countingFetch, getRetryDelay: (n) => (n < 4 ? 0.6 * (n + 1) : null) })
+        ? new mb.UrlSource(src, { parallelism: 6, maxCacheSize: cacheBytes, fetchFn: (i, init) => (disk ? disk.fetch(i, init) : countingFetch(i, init)), getRetryDelay: (n) => (n < 4 ? 0.6 * (n + 1) : null) })
         : new mb.BlobSource(src),
     formats: mb.ALL_FORMATS,
   });
@@ -193,6 +213,7 @@ const FPS_SAMPLE = 48;
 let dovi: DoviConfig | null = null;
 
 async function startVideo(gen: number, at: number, doviMode?: "box" | "dvh1") {
+  disk?.newEpoch(); // reads still open from the previous position must not steer the read-ahead
   const sink: EncodedPacketSink = new mb.EncodedPacketSink(video!);
   const first = (await sink.getKeyPacket(at)) ?? (await sink.getFirstKeyPacket());
   if (!first) throw new Error("unsupported: no key frame to start from");
@@ -338,6 +359,10 @@ async function reset() {
   libavBackend?.stop();
   await libavBackend?.dispose();
   libavBackend = null;
+  openGen++;
+  self.clearInterval(diskTimer);
+  disk?.close();
+  disk = null;
   try {
     input?.dispose();
   } catch {
@@ -362,7 +387,7 @@ async function reset() {
 let queue: Promise<void> = Promise.resolve();
 self.onmessage = (ev: MessageEvent<ToWorker>) => {
   const m = ev.data;
-  if (m.t === "pace" || m.t === "ack" || m.t === "fault" || m.t === "config" || m.t === "tune") return void handle(m);
+  if (m.t === "pace" || m.t === "ack" || m.t === "fault" || m.t === "config" || m.t === "tune" || m.t === "prefetch") return void handle(m);
   queue = queue.then(() => handle(m));
 };
 
@@ -375,7 +400,7 @@ async function handle(m: ToWorker) {
           libavBackend?.stop();
           await libavBackend?.dispose();
           libavBackend = null;
-          await open(m.src, m.cacheBytes);
+          await open(m.src, m.cacheBytes, m.diskCacheBytes);
         }
         break;
       case "prepare":
@@ -430,6 +455,10 @@ async function handle(m: ToWorker) {
         break;
       case "fault":
         faults[m.lane] = m.message;
+        break;
+      case "prefetch":
+        diskRun = m.run;
+        disk?.setActive(m.run);
         break;
       case "tune":
         libavBackend?.tune(m.skipLoopFilter, m.height);
