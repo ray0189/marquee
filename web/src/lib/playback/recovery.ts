@@ -3,7 +3,7 @@
  * Pure state machine (time is passed in), unit-tested in __tests__/recovery.test.ts.
  *
  * Order, cheapest and least disruptive first:
- *   recover -> refresh -> reconnect -> engine -> transcode -> source -> quality
+ *   recover -> refresh -> reconnect -> engine -> source -> quality -> transcode (last resort)
  * Each class of failure uses the subset that can help it (a 403 needs a fresh URL, not a new engine). A plan is a
  * priority list: the first step still allowed is taken, so retries of a step come before the next step.
  *
@@ -40,17 +40,19 @@ export type Decision =
   | { step: RecoveryStep; waitMs: number; attempt: number }
   | { step: null; reason: "ignored" | "cooldown" | "loop" | "exhausted" };
 
+// TorBox's transcode comes after other sources: another release usually plays on the device itself (fast start,
+// full quality, nothing relayed through the server). It stays the last resort when no other source is left.
 const PLANS: Record<ErrorClass, RecoveryStep[]> = {
   expired: ["refresh", "source"],
   network: ["reconnect", "refresh", "source"],
-  stall: ["recover", "reconnect", "engine", "transcode", "source", "quality"],
-  start_timeout: ["engine", "transcode", "source", "quality"],
-  decode: ["engine", "transcode", "source", "quality"],
-  unsupported: ["engine", "transcode", "source"],
-  no_audio: ["engine", "transcode", "source"],
+  stall: ["recover", "reconnect", "engine", "source", "quality", "transcode"],
+  start_timeout: ["engine", "source", "quality", "transcode"],
+  decode: ["engine", "source", "quality", "transcode"],
+  unsupported: ["engine", "source", "transcode"],
+  no_audio: ["engine", "source", "transcode"],
   overload: ["quality", "source"],
   aborted: [],
-  unknown: ["recover", "engine", "transcode", "source", "quality"],
+  unknown: ["recover", "engine", "source", "quality", "transcode"],
 };
 const SOFT: ErrorClass[] = ["stall", "network", "overload"];
 const RETRY_STEPS: RecoveryStep[] = ["recover", "refresh", "reconnect"];

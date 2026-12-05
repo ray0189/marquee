@@ -42,10 +42,14 @@ async function openEngine(src: string, startAt: number, lang: string, engine?: "
   return RemuxSession.open(src, startAt, lang);
 }
 
+const OPEN_DEADLINE_MS = 8000;
+
 async function openSession(sources: string[], startAt: number, lang: string, engine?: "mme" | "legacy"): Promise<EngineSession | null> {
   for (const src of sources) {
     const opening = openEngine(src, startAt, lang, engine);
-    const late = new Promise<null>((r) => setTimeout(() => r(null), 14000));
+    // A URL that hasn't produced a session in 8 s is hung (CORS and network errors reject at once): move on to the
+    // proxy instead of holding the viewer for 14 s per URL before anything else is tried.
+    const late = new Promise<null>((r) => setTimeout(() => r(null), OPEN_DEADLINE_MS));
     try {
       const s = await Promise.race([opening, late]);
       if (s) return s;
@@ -83,7 +87,9 @@ export async function planFile(res: PlayResult, startAt: number, lang: string, o
   // Not on Safari: it plays MP4/HEVC natively and buffers well, and forcing it through MediaSource broke playback.
   const forceRemux = opts.forceRemux || (remuxSupported() && dv.browser !== "safari");
   const hints = res.hints;
-  if (hints.hdr.includes("DV") && dv.browser !== "safari") return { stage: "hls", note: "Dolby Vision isn't supported on this device, so TorBox converts it" };
+  // Dolby Vision with an HDR10 base layer (profile 7/8: "DV HDR") plays as HDR10 in the engine; only DV-only
+  // files (profile 5, no fallback layer) need TorBox's conversion outside Safari.
+  if (hints.hdr.includes("DV") && !hints.hdr.some((h) => h !== "DV") && dv.browser !== "safari") return { stage: "hls", note: "Dolby Vision without an HDR10 layer isn't supported on this device, so TorBox converts it" };
 
   // Fast path: a file whose name says it plays natively here (MP4 + H.264/HEVC-with-decoder, AAC or unnamed
   // audio, one track) starts at once. Reading the file first cost seconds (a 7.7 MB index through the tunnel)

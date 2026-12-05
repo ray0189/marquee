@@ -168,6 +168,21 @@ Verified:
 - Admin UI: every tab renders without script errors; Advanced validates ranges client-side and saves.
 - Deploy and rollback steps: docs/DEPLOYMENT.md.
 
+- **Field report from a real deployment (2026-12-05)** — MME off by default, iPad start 24.3 s, HLS relay p50 5.2 s / p95 55 s
+  over 169 requests (most playback going through TorBox's transcode). Fixed:
+  - Engine "Automatic" meant legacy for everyone since the hardcoded profile was removed in Phase 5. It now means MME
+    wherever it can run (WebAssembly + Worker + MediaSource/ManagedMediaSource); `VITE_MME_DEFAULT=0` is the kill switch.
+  - Planner: the provider transcode now costs 900 points (was 120–150), so any source that plays on the device ranks above it.
+  - Recovery (client and server): other sources and lower quality before the transcode; the server ladder no longer gives
+    up when switches run out but falls through to the transcode as the last resort.
+  - Dolby Vision with an HDR10 layer no longer goes straight to TorBox outside Safari (only DV-only files do).
+  - The "never started" watchdog treated a ready video waiting for a tap (Safari/iPadOS autoplay block) as stuck and
+    switched source / transcoded after 15 s. A decoded first frame now counts as started.
+  - Opening a file waits 8 s per URL (was 14 s) before trying the proxy.
+  - Throughput was never recorded (nothing called `reportThroughput`): now fed every 5 s from the engine's download rate
+    or hls.js's estimate; Playback info reads throughput and per-track buffer from `getPlaybackStats`.
+
 Not yet done / not verified:
-- Real provider accounts; Safari/Firefox; mobile devices.
+- Real provider accounts; Safari/Firefox; mobile devices (the iOS Simulator panel would not attach in this session).
+- The changes above are unit-tested and type-checked, not yet measured on the real iPad/server.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

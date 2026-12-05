@@ -27,7 +27,13 @@ test("preferences: defaults < server < device; invalid values rejected; legacy k
   usePreferenceStore(st);
   resetPreferences();
   assert.deepEqual(getPreferences(), { ...DEFAULT_PREFERENCES });
-  assert.equal(mmeEnabled(), false, "auto engine = off unless the build/server says otherwise");
+  assert.equal(mmeEnabled(), false, "auto engine = off where MME can't run (no Worker/MediaSource here)");
+  const g = globalThis as Record<string, unknown>;
+  g.Worker = class {};
+  g.ManagedMediaSource = class {}; // iPad / iPhone (iOS 17.1+)
+  assert.equal(mmeEnabled(), true, "auto engine = MME wherever it can run");
+  delete g.Worker;
+  delete g.ManagedMediaSource;
 
   setServerDefaults({ engine: "mme", buffering: "long", bogus: 1, downmix: "loud" } as never);
   assert.equal(getPreferences().engine, "mme");

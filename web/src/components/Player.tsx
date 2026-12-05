@@ -22,6 +22,7 @@ import type { LadderCtx, RecoveryLadder } from "../lib/playback/recovery";
 import type { SourcesApi } from "./PlayerSettings";
 import type { EngineSession } from "@marquee/mme/types";
 import { MME_VERSION, mmeEnabled } from "@marquee/mme/flags";
+import { reportThroughput } from "@marquee/mme/capabilities";
 import { useMmeSubtitle } from "../lib/useMmeSubtitle";
 import { PlayerControls, type AudioOption } from "./PlayerControls";
 import type { AudioTrack, MediaType, PlayResult, Release, SubtitleTrack } from "../types";
@@ -500,6 +501,24 @@ export function Player(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready]);
 
+  // Measured network throughput, every 5 s while data is moving: the engine's download rate (remux/MME) or hls.js's
+  // bandwidth estimate (TorBox transcode). Feeds "Playback info", the server's source planner (measuredMbps in the
+  // device profile) and adaptive buffering. Direct play has no reliable measurement and reports nothing.
+  useEffect(() => {
+    if (!ready) return;
+    const t = setInterval(() => {
+      if (document.hidden) return;
+      const lanes = remux.current?.stats?.()?.lanes ?? [];
+      const kBps = lanes.reduce((s, l) => s + (l.rateKBps || 0), 0);
+      if (kBps > 0) return reportThroughput(kBps * 8000);
+      const prov = player.current?.provider;
+      const est = prov && isHLSProvider(prov) ? prov.instance?.bandwidthEstimate : undefined;
+      if (est && est > 0) reportThroughput(est);
+    }, 5000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
+
   // Decoder overload: a high dropped-frame ratio over ~20 s of normal-speed, visible playback.
   useEffect(() => {
     if (!ready) return;
@@ -527,6 +546,9 @@ export function Player(p: Props) {
     let stalls = 0;
     const t = setInterval(() => {
       if (playing.current) return clearInterval(t);
+      // A decoded first frame means the file plays here: it may only be waiting for a tap (Safari/iPadOS block
+      // autoplay with sound). Treating that as "stuck" switched sources or fell back to TorBox's transcode.
+      if ((videoEl()?.readyState ?? 0) >= 2) return clearInterval(t);
       const got = remux.current?.appended ?? 0;
       stalls = mode === "remux" && got > last ? 0 : stalls + 1;
       last = got;

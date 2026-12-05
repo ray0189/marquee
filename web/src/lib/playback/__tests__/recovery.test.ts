@@ -12,9 +12,11 @@ const steps = (l: RecoveryLadder, cls: Parameters<RecoveryLadder["next"]>[0], ct
 };
 
 describe("RecoveryLadder", () => {
-  it("decode errors: engine, then transcode, then another source", () => {
+  it("decode errors: engine, then another source; the provider's transcode is the last resort", () => {
     const l = new RecoveryLadder({ maxRetries: 3 });
-    expect(steps(l, "decode", all, 3)).toEqual(["engine", "transcode", "source"]);
+    expect(steps(l, "decode", all, 2)).toEqual(["engine", "source"]);
+    const solo = new RecoveryLadder({ maxRetries: 3 });
+    expect(steps(solo, "decode", { ...all, hasNextSource: false, hasLowerQuality: false }, 2)).toEqual(["engine", "transcode"]);
   });
   it("expired links refresh before switching source", () => {
     const l = new RecoveryLadder({ maxRetries: 3 });

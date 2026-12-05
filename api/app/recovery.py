@@ -32,15 +32,17 @@ Action = Literal["recover_session", "refresh_url", "reconnect", "alt_engine", "p
 
 MASTER: list[str] = ["recover_session", "refresh_url", "reconnect", "alt_engine", "provider_transcode",
                      "next_source", "next_provider", "lower_quality"]
+# The provider's transcode comes after trying other sources: another release usually plays on the device itself
+# (fast start, full quality, nothing relayed through the server), while the transcode is slow and relayed.
 LADDERS: dict[str, list[str]] = {
     "network_interrupt": ["recover_session", "refresh_url", "reconnect", "next_provider", "next_source"],
     "url_expired": ["refresh_url", "next_provider", "next_source"],
     "upstream_failure": ["refresh_url", "reconnect", "next_provider", "next_source"],
-    "unsupported_format": ["alt_engine", "provider_transcode", "next_source"],
-    "decoder_error": ["recover_session", "alt_engine", "provider_transcode", "next_source", "lower_quality"],
+    "unsupported_format": ["alt_engine", "next_source", "provider_transcode"],
+    "decoder_error": ["recover_session", "alt_engine", "next_source", "lower_quality", "provider_transcode"],
     "insufficient_throughput": ["reconnect", "lower_quality", "next_provider", "next_source"],
-    "software_decode_overload": ["alt_engine", "provider_transcode", "lower_quality", "next_source"],
-    "missing_audio": ["alt_engine", "provider_transcode", "next_source"],
+    "software_decode_overload": ["alt_engine", "lower_quality", "next_source", "provider_transcode"],
+    "missing_audio": ["alt_engine", "next_source", "provider_transcode"],
     "persistent_buffering": ["reconnect", "next_provider", "lower_quality", "next_source"],
     "wrong_content": ["next_source"],
 }
@@ -139,6 +141,7 @@ def next_step(kind: str, s: dict, info_hash: str, provider: str | None, *, max_r
         return "give_up"
     pair = f"{info_hash.lower()}:{provider or ''}"
     used = set(s["steps"].get(pair, []))
+    ask = False
     for step in LADDERS.get(kind, ["next_source"]):
         if step in IN_SOURCE:
             if step in used:
@@ -148,15 +151,19 @@ def next_step(kind: str, s: dict, info_hash: str, provider: str | None, *, max_r
             if step == "alt_engine" and not alt_engine_available:
                 continue
             return step
-        # switching
+        # switching: when no switch is possible, carry on down the ladder (the provider's transcode is the last
+        # resort after the other sources), and only then give up or hand the choice to the viewer.
         if s["switches"] >= max_retries:
-            return "give_up"
+            continue
         if step == "next_provider" and not other_providers:
             continue
         if step == "lower_quality" and not lower_available:
             continue
-        return step if auto_switch else "choose_source"
-    return "give_up"
+        if not auto_switch:
+            ask = True
+            continue
+        return step
+    return "choose_source" if ask else "give_up"
 
 
 def apply(s: dict, step: str, info_hash: str, provider: str | None) -> None:

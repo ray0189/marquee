@@ -141,7 +141,9 @@ def walk(kind, max_retries=2, **kw):
 
 
 def test_ladder_order_bounds_and_settings():
-    assert walk("decoder_error") == ["recover_session", "alt_engine", "provider_transcode", "next_source", "next_source", "give_up"]
+    # Other sources first; the provider's transcode only once switching is used up.
+    assert walk("decoder_error") == ["recover_session", "alt_engine", "next_source", "next_source", "provider_transcode", "give_up"]
+    assert walk("unsupported_format", max_retries=0) == ["alt_engine", "provider_transcode", "give_up"]
     assert walk("network_interrupt", max_retries=1) == ["recover_session", "refresh_url", "reconnect", "next_provider", "give_up"]
     assert walk("wrong_content", max_retries=0) == ["give_up"]
     assert walk("unsupported_format", can_transcode=False, alt_engine_available=False)[:1] == ["next_source"]

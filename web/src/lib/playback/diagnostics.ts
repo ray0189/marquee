@@ -1,11 +1,11 @@
 /**
  * Read-only diagnostics for the player settings menu, and a sanitised text copy for bug reports.
  *
- * Today this reads the <video> element, the engine session's own stats and the MME SDK's diagnostics
- * snapshot (`diagnostics.snapshot()`). REWIRE after the MME merge: take codec/decoder/throughput from the SDK's
- * new diagnostics snapshot instead of `EngineSession.stats()` (docs/progress/player-ui.md).
+ * Reads the <video> element, the engine session's own stats and the MME SDK's `getPlaybackStats()` (one consistent
+ * measurement of throughput and buffer for every path: MME, legacy remux, direct, HLS).
  */
 import type { EngineSession } from "@marquee/mme/types";
+import { getPlaybackStats } from "@marquee/mme/playback-stats";
 
 export interface DiagRow {
   label: string;
@@ -71,11 +71,23 @@ export function collect(i: DiagInput): DiagRow[] {
   if (v && v.videoWidth) add("Picture", `${v.videoWidth}×${v.videoHeight}${i.hints?.hdr.length ? ` · ${i.hints.hdr.join("/")}` : ""}`);
   const dur = v && isFinite(v.duration) ? v.duration : 0;
   add("Bitrate", i.file && i.file.size > 0 && dur > 60 ? `${((i.file.size * 8) / dur / 1e6).toFixed(1)} Mbps average` : null);
+  // One source of truth for network and buffer figures, the same one the engine's own diagnostics use.
+  let ps: ReturnType<typeof getPlaybackStats> | null = null;
+  try {
+    ps = getPlaybackStats(v, i.session, { path: i.mode });
+  } catch {
+    ps = null;
+  }
   const lanes = st?.lanes ?? [];
   const rate = lanes.reduce((s, l) => s + (l.rateKBps || 0), 0);
   const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
-  add("Network throughput", rate > 0 ? `${((rate * 8) / 1000).toFixed(1)} Mbps (engine)` : conn?.downlink ? `~${conn.downlink} Mbps (browser estimate)` : null);
-  add("Buffered ahead", v ? `${bufferedAhead(v).toFixed(0)} s` : null);
+  const measured = ps?.throughputMbps ?? (rate > 0 ? (rate * 8) / 1000 : null);
+  add("Network throughput", measured != null && measured > 0 ? `${measured.toFixed(1)} Mbps (measured)` : conn?.downlink ? `~${conn.downlink} Mbps (browser estimate)` : null);
+  const ahead = ps ? ps.bufferedSeconds.playable : v ? bufferedAhead(v) : null;
+  const per = ps && (ps.bufferedSeconds.video != null || ps.bufferedSeconds.audio != null)
+    ? ` (video ${ps.bufferedSeconds.video?.toFixed(0) ?? "?"} s · audio ${ps.bufferedSeconds.audio?.toFixed(0) ?? "?"} s)`
+    : "";
+  add("Buffered ahead", ahead != null ? `${ahead.toFixed(0)} s${per}` : null);
   const f = frameCounts(v);
   add("Dropped frames", f ? `${f.dropped} of ${f.total}${f.total ? ` (${((f.dropped / f.total) * 100).toFixed(1)}%)` : ""}` : null);
   const dec = st?.transcode ? `${st.transcode.decoder} decode (${st.transcode.from})` : st?.decode ? `hardware: ${st.decode.hardware}${st.decode.smooth ? ", smooth" : ""}` : i.mode === "remux" || i.mode === "direct" || i.mode === "hls" ? "browser built-in" : null;

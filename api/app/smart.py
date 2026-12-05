@@ -292,6 +292,11 @@ def _can_transcode(item: dict, ctx: Ctx, p: Prefs) -> bool:
     return any(x in ctx.transcoders for x in provs)
 
 
+# The provider's transcode is the last resort (slow start, fixed quality, relayed through the server): it costs more
+# than the whole gap between 2160p and 720p, so any source that plays on the device itself ranks above it.
+TRANSCODE_PENALTY = 900
+
+
 def playback_path(rel: Release, dev: DeviceProfile | None, p: Prefs, can_transcode: bool) -> tuple[Path, int, list[str]]:
     dev = dev or DeviceProfile()
     v = rel.codec or "avc"
@@ -326,7 +331,7 @@ def playback_path(rel: Release, dev: DeviceProfile | None, p: Prefs, can_transco
         elif dev.mse:
             path = "remux"
         elif can_transcode:
-            path, pts = "provider_transcode", pts - 120
+            path, pts = "provider_transcode", pts - TRANSCODE_PENALTY
             why.append("no MSE: needs the provider's transcode")
         else:
             path, pts = "native", pts - 200
@@ -341,7 +346,7 @@ def playback_path(rel: Release, dev: DeviceProfile | None, p: Prefs, can_transco
             pts -= 60
             why.append("may overload this CPU")
     elif can_transcode:
-        path, pts = "provider_transcode", pts - 150
+        path, pts = "provider_transcode", pts - TRANSCODE_PENALTY
         why.append("needs the provider's transcode (slower start)")
     else:
         path, pts = ("mme_wasm" if mme else "native"), pts - 400
