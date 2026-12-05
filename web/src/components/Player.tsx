@@ -14,7 +14,7 @@ import { audioScore, remuxSupported, warmRemux } from "../lib/remux";
 import { diagnostics, installDiagnostics } from "@marquee/mme/diagnostics";
 import { classify, STALL_ACT_S, type Signal } from "../lib/playback/classify";
 import type { ErrorClass, RecoveryStep } from "../lib/playback/contracts";
-import { collect, frameCounts } from "../lib/playback/diagnostics";
+import { bufferedAhead, collect, frameCounts } from "../lib/playback/diagnostics";
 import { cutOf, mapPosition } from "../lib/playback/position";
 import { getPrefs, setPrefs, usePrefs } from "../lib/playback/prefs";
 import { refreshPlay, reportFailure, reportRecovered } from "../lib/playback/playbackClient";
@@ -294,7 +294,7 @@ export function Player(p: Props) {
           const direct = await playReq("direct");
           directRes.current = direct;
           if (cancelled) return;
-          setStatus("Opening the film…");
+          setStatus(p.type === "tv" ? "Opening the episode…" : "Opening the film…");
           const plan = await planFile(direct, resumeAt.current, prefLang());
           if (cancelled) {
             plan.session?.destroy();
@@ -508,6 +508,10 @@ export function Player(p: Props) {
     if (!ready) return;
     const t = setInterval(() => {
       if (document.hidden) return;
+      // Only while the buffer is filling: with minutes buffered the engine fetches at the playback rate, which says
+      // nothing about the connection and would make the planner pick smaller sources than this link can carry.
+      const v = videoEl();
+      if (!v || bufferedAhead(v) > 45) return;
       const lanes = remux.current?.stats?.()?.lanes ?? [];
       const kBps = lanes.reduce((s, l) => s + (l.rateKBps || 0), 0);
       if (kBps > 0) return reportThroughput(kBps * 8000);

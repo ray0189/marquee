@@ -182,7 +182,22 @@ Verified:
   - Throughput was never recorded (nothing called `reportThroughput`): now fed every 5 s from the engine's download rate
     or hls.js's estimate; Playback info reads throughput and per-track buffer from `getPlaybackStats`.
 
+- **Live test on the deployed site (Chrome, Mac, 2026-12-05)**: MME is now the default ("Automatic" → MME fast path).
+  Endgame (YTS MP4, AAC 5.1): playing 10.8 s after opening the page, 0 rebuffers, 0.1 % dropped, a 50-minute seek
+  resumed in 1.3 s. The Last of Us S1E1 (11 GB Blu-ray MKV, TrueHD Atmos 7.1): plays through MME with TrueHD
+  converted, ~11.5 s to first frame (2.6 s discovery, ~7 s opening the MKV). Fixed from what it showed:
+  - `/api/playback/plan` started a second discovery on a cold cache (4.4 s, double indexer/provider load) while
+    the stream list's discovery was already running; it now reads that discovery's partial list (`:partial`/`:busy`).
+  - Throughput was sampled while the buffer was full (download at playback speed), reporting 2.2 Mbps on a fast link
+    and feeding that to the planner. Now only sampled while the buffer is filling; diagnostics show the current
+    download rate separately.
+  - Diagnostics now show the real audio output (stereo, downmixed from the source layout) instead of the source
+    channel count; MME version label; "Opening the episode…" for TV.
+  Open: Cloudflare Web Analytics' injected beacon is blocked by the CSP (turn off its auto-injection in Cloudflare
+  rather than widening script-src); three MKV tracks dropped as "unsupported content encoding" (likely compressed
+  embedded subtitles); Vidstack is deprecated upstream (security fixes until Jan 2028); ~7 s to open a large MKV.
+
 Not yet done / not verified:
-- Real provider accounts; Safari/Firefox; mobile devices (the iOS Simulator panel would not attach in this session).
+- Real provider accounts beyond TorBox; Safari/Firefox; mobile devices (the iOS Simulator panel would not attach in this session).
 - The changes above are unit-tested and type-checked, not yet measured on the real iPad/server.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

@@ -66,7 +66,11 @@ export function collect(i: DiagInput): DiagRow[] {
   add("Provider", i.provider);
   const vcodec = i.session?.videoCodecString || st?.codec?.family || i.hints?.codec || "";
   const acur = i.session?.audios?.[i.session.audioIndex];
-  const acodec = acur ? `${acur.codec}${acur.copy ? "" : ` → ${acur.out ?? "aac"}`}${acur.channels ? ` (${acur.channels} ch)` : ""}` : (i.hints?.audio ?? []).join(", ");
+  // What reaches the speakers: the engine's downmixer reports its input layout once it runs (output is stereo).
+  const mix = (st as { audioMix?: { layout: string; channels: number } | null } | null)?.audioMix ?? null;
+  const acodec = acur
+    ? `${acur.codec}${acur.channels ? ` ${acur.channels} ch` : ""}${acur.copy ? "" : ` → ${acur.out ?? "aac"}${mix ? ` stereo (downmixed from ${mix.layout}, dialogue kept)` : ""}`}`
+    : (i.hints?.audio ?? []).join(", ");
   add("Codecs", [vcodec && `video ${vcodec}`, acodec && `audio ${acodec}`, i.hints?.container && `in ${i.hints.container}`].filter(Boolean).join(" · "));
   if (v && v.videoWidth) add("Picture", `${v.videoWidth}×${v.videoHeight}${i.hints?.hdr.length ? ` · ${i.hints.hdr.join("/")}` : ""}`);
   const dur = v && isFinite(v.duration) ? v.duration : 0;
@@ -81,8 +85,8 @@ export function collect(i: DiagInput): DiagRow[] {
   const lanes = st?.lanes ?? [];
   const rate = lanes.reduce((s, l) => s + (l.rateKBps || 0), 0);
   const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
-  const measured = ps?.throughputMbps ?? (rate > 0 ? (rate * 8) / 1000 : null);
-  add("Network throughput", measured != null && measured > 0 ? `${measured.toFixed(1)} Mbps (measured)` : conn?.downlink ? `~${conn.downlink} Mbps (browser estimate)` : null);
+  add("Network throughput", ps?.throughputMbps ? `${ps.throughputMbps.toFixed(1)} Mbps (measured while filling the buffer)` : conn?.downlink ? `~${conn.downlink} Mbps (browser estimate)` : null);
+  if (rate > 0) add("Download rate now", `${((rate * 8) / 1000).toFixed(1)} Mbps${v && bufferedAhead(v) > 45 ? " (buffer full: fetching at playback speed)" : ""}`);
   const ahead = ps ? ps.bufferedSeconds.playable : v ? bufferedAhead(v) : null;
   const per = ps && (ps.bufferedSeconds.video != null || ps.bufferedSeconds.audio != null)
     ? ` (video ${ps.bufferedSeconds.video?.toFixed(0) ?? "?"} s · audio ${ps.bufferedSeconds.audio?.toFixed(0) ?? "?"} s)`

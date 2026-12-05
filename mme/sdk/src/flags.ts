@@ -8,7 +8,7 @@
  */
 import { getPreferences, setPreference } from "./preferences";
 
-export const MME_VERSION = "0.1.0-alpha.2";
+export const MME_VERSION = "0.2.0-alpha.2";
 
 /** MME needs WebAssembly, workers and MediaSource (or iOS 17.1+'s ManagedMediaSource). Where it can't start, the
  *  player falls back to the legacy remux on its own, so "auto" can safely mean MME everywhere it can run. */

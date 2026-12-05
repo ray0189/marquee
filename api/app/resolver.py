@@ -171,6 +171,9 @@ async def resolve(meta: dict, season: int | None, episode: int | None, ip: str) 
         yield {"type": "done"}
         return
 
+    # While this discovery runs, other requests for the same title (the player's /api/playback/plan) read the
+    # list found so far instead of starting a second discovery against the same indexers and providers.
+    await redis.setex(f"{ck}:busy", 90, "1")
     pool: dict[str, Candidate] = {}
     for c in await library.match(meta["title"], meta.get("year"), mt, season, episode):
         pool[c.hash] = c
@@ -231,6 +234,7 @@ async def resolve(meta: dict, season: int | None, episode: int | None, ip: str) 
                     yield {"type": "error", "code": e.code, "message": e.detail or f"{_label(e)} is unavailable"}
                     return
                 items, hidden = rank(pool, q, mt, answered, title)
+                await redis.setex(f"{ck}:partial", 90, json.dumps({"items": items}))
                 yield {"type": "streams", "final": False, "items": items, "hidden": hidden}
                 if good_at is None and smart.good_enough(items, min(1080, max(720, q["min_resolution"]))):
                     good_at = time.monotonic()
@@ -238,6 +242,7 @@ async def resolve(meta: dict, season: int | None, episode: int | None, ip: str) 
     finally:
         for t in tasks:
             t.cancel()
+        await redis.delete(f"{ck}:busy")
 
     items, hidden = rank(pool, q, mt, answered, title)
     if skipped:

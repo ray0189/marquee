@@ -11,6 +11,8 @@ Contract: docs/progress/providers.md.
 
 from __future__ import annotations
 
+import asyncio
+
 import json
 import logging
 import time
@@ -152,10 +154,18 @@ async def _meta(ref: TitleRef) -> dict:
 
 
 async def _items(m: dict, ref: TitleRef, ip: str) -> list[dict]:
-    """The title's source list: the shared cache when present, else run discovery until it is ready."""
-    hit = await redis.get(f"streams:{resolver.CACHE_VERSION}:{m['imdb_id']}:{ref.season or 0}:{ref.episode or 0}")
-    if hit:
-        return json.loads(hit)["items"]
+    """The title's source list: the shared cache when present; else what a discovery already running for this title
+    has found so far (the watch page's stream list starts one first); else run discovery until it is ready."""
+    ck = f"streams:{resolver.CACHE_VERSION}:{m['imdb_id']}:{ref.season or 0}:{ref.episode or 0}"
+    for i in range(8):  # up to ~1.6 s for a running discovery to list something
+        hit = await redis.get(ck) or await redis.get(f"{ck}:partial")
+        if hit:
+            return json.loads(hit)["items"]
+        if not await redis.exists(f"{ck}:busy"):
+            break
+        await asyncio.sleep(0.2)
+    else:
+        return []  # discovery is running but has nothing yet: the player keeps its own order
     items: list[dict] = []
     agen = resolver.resolve(m, ref.season, ref.episode, ip)
     try:
