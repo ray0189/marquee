@@ -72,9 +72,9 @@ Efficiency / bugs
 | 3 Other provider adapters | not started | | |
 | 4 Smart playback + recovery | not started | | |
 | 5 MME buffering/audio/video | not started | | |
-| 6 Unified player settings | not started | | |
-| 7 Advanced admin + monitoring | not started | | |
-| 8 Cloudflare | not started | | |
+| 6 Unified player settings | **merged** (wt/player) | d151940 | 42 vitest tests; not browser-verified yet; see docs/progress/player-ui.md |
+| 7 Advanced admin + monitoring | **merged** (wt/admin) | merge commit | API 81 passed; see docs/progress/admin-cloudflare.md |
+| 8 Cloudflare | **merged** (wt/admin) | merge commit | mocked HTTP only; 2 API details unverified (see progress file) |
 | 9 Backup & restore | not started | | reuse PR #2 |
 | 10 Migration + handover | not started | | |
 | 11 Tests, docs, release prep | not started | | |
@@ -121,6 +121,13 @@ Base-branch extras: CI gained Rust tests, pip-audit, npm/cargo audit (report-onl
 (open redirect via backslash/tab, ReDoS in matchPath; SSR items don't apply). Fix requires v7 (breaking) — scheduled
 for the final pass once parallel work has merged (shared node_modules).
 
-## 7. Next action
+## 7. Post-merge wiring still owed (do after wt/providers merges)
+
+- Runtime settings `stream_cache_minutes`, `api_concurrency`, `discovery_timeout_s`, `good_enough_wait_s` into resolver/indexers.
+- Replace `monitor.provider_health()` with provider-registry health; call `metrics.incr("playback.failure"/"playback.recovered")`.
+- Player adapters in `web/src/lib/playback/` → confirm shapes against providers' contract (see docs/progress/player-ui.md).
+- MME exports (capability profile, prefs, diagnostics, subtitles) → player adapters.
+
+## 8. Next action
 
 Wait for stream results; merge each; then player UI stream; then Phase 11.
