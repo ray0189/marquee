@@ -74,6 +74,8 @@ export interface EngineStats {
   network?: { measuredMbps: number | null; headroom: number | null; readCachedMB: number };
   /** Source layout of the converted audio track and which mixer made the stereo (null: copied, not converted). */
   audioMix?: { layout: string; channels: number; impl: "wasm" | "js" } | null;
+  /** Open timeline in ms since open() began: probe steps (probe.*), audio decoder setup (prepared), first media per lane (first.*). */
+  openPhases?: Record<string, number>;
   /** Re-encode path: decode rate vs the film's frame rate, output height, governor level. */
   decodeRate?: { fps: number; contentFps: number; height: number; level: number } | null;
   holesRefilled?: number;

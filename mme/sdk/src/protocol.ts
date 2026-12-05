@@ -68,6 +68,8 @@ export type ToMain =
       hdr: boolean;
       audio: ProbeAudio[];
       ms: number;
+      /** Time spent in each open step (ms) and the range requests made, for diagnostics. */
+      phases?: Record<string, number>;
       /** "libav": demuxed by FFmpeg; video copied (copyVideo) or decoded and re-encoded to H.264 (transcode). */
       backend?: "mediabunny" | "libav";
       transcode?: { from: string; decoder: "webcodecs" | "software" };
@@ -77,6 +79,8 @@ export type ToMain =
       encoder?: "aac" | "flac" | null;
     }
   | { t: "prepared"; decodable: boolean[]; encoder: "aac" | "flac" | null }
+  /** Frame rate measured from the first packets the video lane read (sent once, after the probe). */
+  | { t: "fps"; fps: number }
   | { t: "started"; lane: LaneKind; gen: number; offset: number }
   | { t: "chunk"; lane: LaneKind; gen: number; data: ArrayBuffer; until: number }
   | { t: "done"; lane: LaneKind; gen: number }

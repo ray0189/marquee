@@ -197,7 +197,18 @@ Verified:
   rather than widening script-src); three MKV tracks dropped as "unsupported content encoding" (likely compressed
   embedded subtitles); Vidstack is deprecated upstream (security fixes until Jan 2028); ~7 s to open a large MKV.
 
+- Slow MKV open (measured locally with `web/openprobe.html`, 935 MB 1080p TrueHD MKV over a 40 Mbit/s, 200 ms link):
+  the open probe read ~16 MB from the start of the file to work out the frame rate (3.3 s). The frame rate is now
+  measured from the first 48 packets the video lane decodes anyway (`mme/sdk/src/fps.ts`). Open 3.9 s → 0.5 s,
+  first frame 6.1 s → 2.5 s. Open phases are in the engine stats (`openPhases`).
+- Episode jumped to the next one / marked finished mid-episode: an MME lane that stopped early ended the stream,
+  which shrank the duration; the history save then marked it finished and "ended" played the next episode. Now a
+  lane that ends >10 s short of the file's length resumes (up to 3 times); history uses the file's known length; and
+  "ended" more than 60 s short of it is treated as a stall (recovery ladder), not the end.
+- History saves throttled to one per 5 s unless the position jumped (the live log showed 34 PUTs in a burst).
+
 Not yet done / not verified:
+- Live re-test of the MKV open time and the episode-jump fix after redeploy.
 - Real provider accounts beyond TorBox; Safari/Firefox; mobile devices (the iOS Simulator panel would not attach in this session).
 - The changes above are unit-tested and type-checked, not yet measured on the real iPad/server.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

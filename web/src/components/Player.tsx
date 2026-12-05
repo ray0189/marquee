@@ -650,11 +650,19 @@ export function Player(p: Props) {
   }, []);
 
   // Save position every 15s, when hidden, and on exit.
-  const save = useCallback(() => {
+  // Throttled: visibility can flip many times a second (a backgrounded or covered window), which sent dozens of
+  // identical saves in a burst. Closing the page always saves.
+  const lastSave = useRef({ at: 0, pos: -1 });
+  const save = useCallback((force?: unknown) => {
     const pl = player.current;
     if (!pl || !playing.current) return;
-    const duration = pl.duration;
-    if (!isFinite(duration) || duration <= 0) return;
+    // The file's full length when known: an engine that ended its stream early reports only what's buffered, which
+    // would save the episode as finished (and make the next one "up next").
+    const duration = Math.max(isFinite(pl.duration) ? pl.duration : 0, lastDur.current ?? 0);
+    if (duration <= 0) return;
+    const now = Date.now();
+    if (force !== true && now - lastSave.current.at < 5000 && Math.abs(pl.currentTime - lastSave.current.pos) < 5) return;
+    lastSave.current = { at: now, pos: pl.currentTime };
     void fetch("/api/history", {
       method: "PUT",
       keepalive: true,
@@ -668,12 +676,13 @@ export function Player(p: Props) {
     const t = setInterval(save, 15000);
     const onHide = () => document.visibilityState === "hidden" && save();
     document.addEventListener("visibilitychange", onHide);
-    window.addEventListener("pagehide", save);
+    const onLeave = () => save(true);
+    window.addEventListener("pagehide", onLeave);
     return () => {
       clearInterval(t);
       document.removeEventListener("visibilitychange", onHide);
-      window.removeEventListener("pagehide", save);
-      save();
+      window.removeEventListener("pagehide", onLeave);
+      save(true);
     };
   }, [save]);
 
@@ -918,7 +927,16 @@ export function Player(p: Props) {
                 applyPreferredAudio(list);
               }
             }}
-            onEnded={() => p.next && p.onNext()}
+            onEnded={() => {
+              // Only a real end moves on: "ended" short of the file's known length is a stream that stopped early.
+              const full = lastDur.current;
+              const at = player.current?.currentTime ?? 0;
+              if (full && at < full - 60) {
+                problemRef.current({ kind: "stall", seconds: STALL_ACT_S, seeking: false, paused: false, online: navigator.onLine, hidden: document.hidden });
+                return;
+              }
+              if (p.next) p.onNext();
+            }}
             onError={(detail) => {
               console.error("[marquee] playback error", detail);
               const e = detail?.error as { response?: { code?: number }; data?: { response?: { code?: number } } } | undefined;

@@ -7,6 +7,7 @@
  * Flow control: each lane runs only while the main thread says so (`pace`), based on the Rust planner's targets.
  */
 import type { Conversion, EncodedPacket, EncodedPacketSink, EncodedVideoPacketSource, Input, InputAudioTrack, InputVideoTrack, Output } from "mediabunny";
+import { frameRate } from "./fps";
 import type { ToMain, ToWorker, LaneKind } from "./protocol";
 import type { LibavBackend } from "./libav-backend";
 import { loadCore } from "./core";
@@ -76,17 +77,32 @@ function send(k: LaneKind, gen: number, data: Uint8Array, until: number) {
 
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e);
 
+/** Range requests made by the main demuxer (count, bytes received): open-time diagnostics. */
+const net = { requests: 0, bytes: 0 };
+const countingFetch: typeof fetch = async (input, init) => {
+  net.requests++;
+  const res = await fetch(input, init);
+  net.bytes += Number(res.headers.get("content-length") || 0);
+  return res;
+};
+
 async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
+  const tImport = performance.now();
   mb = await import("mediabunny");
   const t0 = performance.now();
+  const phases: Record<string, number> = { import: Math.round(t0 - tImport) };
+  const mark = (k: string, from: number) => (phases[k] = Math.round(performance.now() - from));
+  net.requests = 0;
+  net.bytes = 0;
   input = new mb.Input({
     source:
       typeof src === "string"
-        ? new mb.UrlSource(src, { parallelism: 6, maxCacheSize: cacheBytes, getRetryDelay: (n) => (n < 4 ? 0.6 * (n + 1) : null) })
+        ? new mb.UrlSource(src, { parallelism: 6, maxCacheSize: cacheBytes, fetchFn: countingFetch, getRetryDelay: (n) => (n < 4 ? 0.6 * (n + 1) : null) })
         : new mb.BlobSource(src),
     formats: mb.ALL_FORMATS,
   });
   video = await input.getPrimaryVideoTrack();
+  mark("tracks", t0);
   if (!video) return post({ t: "probe", ok: false, reason: "No video track" });
   const [codec, container, duration, width, height, hdr] = await Promise.all([
     video.getCodecParameterString().then((c) => c ?? ""),
@@ -96,11 +112,11 @@ async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
     video.getDisplayHeight().catch(() => 0),
     video.hasHighDynamicRange().catch(() => false),
   ]);
-  // Frame rate from the first ~120 packets (cheap: packet headers only).
-  const fps = await video
-    .computePacketStats(120)
-    .then((s) => s.averagePacketRate)
-    .catch(() => 0);
+  mark("metadata", t0);
+  // Frame rate is NOT measured here: that read ~120 packets from the start of the file (16 MB at 1080p Blu-ray
+  // bitrates, ~3 s on a 40 Mbit/s link, even when resuming mid-film). The video lane derives it from the packets
+  // it downloads anyway and reports it with an "fps" message.
+  const fps = 0;
   tracks = await input.getAudioTracks();
   const audio = await Promise.all(
     tracks.map(async (t) => ({
@@ -112,7 +128,10 @@ async function open(src: string | Blob, cacheBytes = 64 * 1024 * 1024) {
     })),
   );
   audioCodecs = audio.map((a) => a.codec);
-  post({ t: "probe", ok: true, codec, container: container.split(";")[0].trim(), duration, width, height, fps, hdr, audio, ms: performance.now() - t0 });
+  mark("total", t0);
+  phases.requests = net.requests;
+  phases.kB = Math.round(net.bytes / 1024);
+  post({ t: "probe", ok: true, codec, container: container.split(";")[0].trim(), duration, width, height, fps, hdr, audio, ms: performance.now() - t0, phases });
 }
 
 async function prepare(copyable: boolean[], aacMse: boolean, flacMse: boolean) {
@@ -140,6 +159,7 @@ function newOutput(k: LaneKind, gen: number, untilRef: { v: number }) {
   });
 }
 
+const FPS_SAMPLE = 48;
 /**
  * Video lane: copy the packets untouched (the browser's hardware decoder does the work). The file's own key-frame
  * marks are trusted (Blu-ray encodes are open-GOP), and leading frames of the first group are dropped.
@@ -160,8 +180,16 @@ async function startVideo(gen: number, at: number) {
   const meta = { decoderConfig: (await video!.getDecoderConfig()) ?? undefined };
   let n = 0;
   let firstGop = true;
+  const stamps: number[] = [];
   for await (const p of sink.packets(first) as AsyncIterable<EncodedPacket>) {
     if (!alive("video", gen)) return;
+    if (stamps.length < FPS_SAMPLE) {
+      stamps.push(p.timestamp);
+      if (stamps.length === FPS_SAMPLE) {
+        const fps = frameRate(stamps);
+        if (fps) post({ t: "fps", fps });
+      }
+    }
     if (firstGop && p.timestamp < base) continue;
     if (p.type === "key" && p !== first && p.timestamp > base) firstGop = false;
     if (n++ % 12 === 0) {

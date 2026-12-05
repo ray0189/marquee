@@ -54,6 +54,8 @@ class Lane {
   queued = 0; // bytes received from the worker, not yet appended
   until = 0; // absolute film time produced through
   done = false;
+  /** Times this lane stopped before the end of the file and was resumed (see "done"). */
+  earlyEnds = 0;
   running = true; // last pace state sent to the worker
   lastChunkAt = 0;
   obsBytes = 0;
@@ -117,6 +119,9 @@ export class MmeSession implements EngineSession {
   private healthySince = 0;
   private lastTime = 0;
   private info = { width: 0, height: 0, fps: 0, hdr: false, workerMs: 0 };
+  /** Open timeline (ms since open() began): worker probe steps, audio decoder setup, first media per lane. */
+  private openPhases: Record<string, number> = {};
+  private readonly born = performance.now();
   private codecInfo: EngineStats["codec"] = null;
   private decode: DecodeCaps | null = null;
   private recoveries = 0;
@@ -233,6 +238,8 @@ export class MmeSession implements EngineSession {
     this.container = p.container;
     this.duration = p.duration;
     this.info = { width: p.width, height: p.height, fps: p.fps, hdr: p.hdr, workerMs: p.ms };
+    for (const [k, v] of Object.entries(p.phases ?? {})) this.openPhases[`probe.${k}`] = v;
+    this.openPhases.probed = Math.round(performance.now() - this.born);
     if (!p.codec || !msTypeOk(`video/mp4; codecs="${p.codec}"`)) throw new MmeUnsupported(`Video codec ${p.codec || "?"} not playable here`);
 
     const ci = this.core.parse_codec(p.codec);
@@ -262,6 +269,7 @@ export class MmeSession implements EngineSession {
     let encoder: "aac" | "flac" | null = null;
     if (copyable.some((c) => !c)) {
       const r = await this.ask({ t: "prepare", copyable, aacMse: msTypeOk('audio/mp4; codecs="mp4a.40.2"'), flacMse: msTypeOk('audio/mp4; codecs="flac"') }, "prepared");
+      this.openPhases.prepared = Math.round(performance.now() - this.born);
       if (r.t === "prepared") {
         decodable = r.decodable;
         encoder = r.encoder;
@@ -297,6 +305,7 @@ export class MmeSession implements EngineSession {
       return;
     }
     if (m.t === "decode-rate") return void this.onDecodeRate(m);
+    if (m.t === "fps") return void (this.info.fps = m.fps);
     if (m.t === "trace") return void console.debug("[mme worker]", m.msg);
     if (m.t === "sub") {
       const e = { track: m.track, start: m.start, end: m.end, text: m.text, data: new Uint8Array(m.data) };
@@ -332,6 +341,7 @@ export class MmeSession implements EngineSession {
         break;
       }
       case "chunk": {
+        this.openPhases[`first.${m.lane}`] ??= Math.round(performance.now() - this.born);
         const data = new Uint8Array(m.data);
         const gen = l.gen;
         l.queued += data.byteLength;
@@ -363,6 +373,16 @@ export class MmeSession implements EngineSession {
         const gen = l.gen;
         l.chain = l.chain.then(() => {
           if (gen !== l.gen) return;
+          // A lane that stops well before the end (the reader gave up, a truncated response) must not end the
+          // stream: endOfStream() would shrink the duration to what's buffered, the player would save the title as
+          // finished and jump to the next episode. Resume the lane where it stopped instead (bounded).
+          if (this.duration > 60 && l.until < this.duration - 10 && (l.earlyEnds ?? 0) < 3) {
+            l.earlyEnds = (l.earlyEnds ?? 0) + 1;
+            this.recoveries++;
+            this.lastRecovery = `${l.kind} lane ended early at ${l.until.toFixed(0)} s of ${this.duration.toFixed(0)} s → resume`;
+            this.startLane(l, l.until);
+            return;
+          }
           l.done = true;
           if (!this.dead && this.lanes.every((x) => x.done) && this.mse.readyState === "open" && !this.lanes.some((x) => x.sb?.updating)) {
             try {
@@ -828,6 +848,7 @@ export class MmeSession implements EngineSession {
       budget: { videoMB: this.budget.video_bytes / MB, audioMB: this.budget.audio_bytes / MB, readCacheMB: this.budget.cache_bytes / MB, minAhead: this.budget.min_ahead, maxAhead: this.budget.max_ahead },
       network: { measuredMbps: this.netBps ? this.netBps / 1e6 : null, headroom: headroom || null, readCachedMB: this.readCacheBytes / MB },
       audioMix: this.audioLayout,
+      openPhases: this.openPhases,
       decodeRate: this.decodeRate ? { ...this.decodeRate, level: this.governor?.level() ?? 0 } : null,
       holesRefilled: this.holesRefilled,
       paused: !!this.video?.paused,
