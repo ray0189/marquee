@@ -125,7 +125,7 @@ function Restore({ st, reload, initial }: { st: Status; reload: () => void; init
       )}
       {source && (
         <div className="space-y-3">
-          <p className="text-sm text-bone-dim">Selected: {source.run_id ? `backup #${source.run_id} from the list below` : "uploaded file"}</p>
+          <p className="text-sm text-bone-dim">Selected: {source.run_id ? `backup #${source.run_id} from the list above` : "uploaded file"}</p>
           <input className="input" type="password" autoComplete="off" placeholder="Backup password" value={password} onChange={(e) => setPassword(e.target.value)} />
           <button className="btn-ghost" disabled={busy || password.length < 12}
             onClick={() => go(async () => setPreview(await adminSend<Preview>("POST", "/backup/inspect", { source, password })))}>
@@ -323,18 +323,18 @@ export default function BackupTab() {
       <div className="card overflow-x-auto !p-0">
         <table className="w-full text-sm">
           <thead className="text-left text-xs uppercase tracking-wider text-bone-mute">
-            <tr><th className="px-5 py-3">When</th><th>Kind</th><th>Status</th><th>Size</th><th>Contents</th><th /></tr>
+            <tr><th className="px-5 py-3">When</th><th className="px-3">Kind</th><th className="px-3">Status</th><th className="px-3">Size</th><th className="px-3">Contents</th><th /></tr>
           </thead>
           <tbody className="divide-y divide-white/5">
             {st.history.map((r) => (
               <tr key={r.id}>
                 <td className="px-5 py-3 text-bone-dim">{when(r.started_at)}</td>
-                <td>{r.kind}</td>
-                <td className={r.status === "ok" ? "text-moss" : r.status === "failed" ? "text-ember" : ""} title={r.error}>
+                <td className="px-3">{r.kind}</td>
+                <td className={`px-3 ${r.status === "ok" ? "text-moss" : r.status === "failed" ? "text-ember" : ""}`} title={r.error}>
                   {r.status}{r.destinations.filter((d) => d.target !== "local").map((d) => ` · ${d.target} ${d.ok ? "✓" : "✗"}`).join("")}
                 </td>
-                <td className="tabular-nums text-bone-dim">{r.size ? fmtBytes(r.size) : ""}</td>
-                <td className="text-bone-dim">{r.status === "ok" ? summary(r.counts) : r.error}</td>
+                <td className="whitespace-nowrap px-3 tabular-nums text-bone-dim">{r.size ? fmtBytes(r.size) : ""}</td>
+                <td className="px-3 text-bone-dim">{r.status === "ok" ? summary(r.counts) : r.error}</td>
                 <td className="whitespace-nowrap pr-4 text-right">
                   {r.available && (
                     <>
