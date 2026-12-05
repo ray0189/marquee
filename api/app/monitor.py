@@ -263,22 +263,28 @@ async def worker() -> dict:
 
 
 async def provider_health() -> dict:
-    """HOOK for the provider layer: return {"status": ..., "providers": [{"name", "status", ...}]}.
+    """Health of every configured provider from the provider layer's own records (circuit breaker + the last
+    health check). Makes no outbound calls, so the Monitor tab's polling never spends provider quota.
+    Shape: {"status": ok|degraded|down|unconfigured, "providers": [{"name", "status", ...}]}. No keys or e-mails."""
+    from .providers import registry, resilience
 
-    Today this asks TorBox through the existing cached user lookup (at most one call a minute: the 60 s tb:me cache shared with the admin overview).
-    The provider abstraction is expected to replace this function with one that iterates its registered providers;
-    keep the return shape. Never return account e-mails or keys here.
-    """
-    from . import settings_store as store, torbox
-
-    if not await store.torbox_key():
+    out = []
+    for p in await registry.configured():
+        br = await resilience.breaker_state(p.name)
+        last = await resilience.last_health(p.name) or {}
+        if br.get("open"):
+            st = "down"
+        elif br.get("fails") or last.get("ok") is False:
+            st = "degraded"
+        else:
+            st = "ok" if last.get("ok") else "unknown"
+        out.append({"name": p.name, "label": p.label, "status": st, "breaker": br, "last_ms": last.get("ms"),
+                    "last_check": last.get("at"), "last_error": None if last.get("ok", True) else last.get("code")})
+    if not out:
         return {"status": "unconfigured", "providers": []}
-    try:
-        me = await torbox.user_me_cached()
-        p = {"name": "torbox", "status": "ok", "plan": me.get("plan"), "premium_expires_at": me.get("premium_expires_at")}
-    except torbox.TorBoxError as e:
-        p = {"name": "torbox", "status": "down", "error": e.code}
-    return {"status": p["status"], "providers": [p]}
+    sts = {x["status"] for x in out}
+    overall = "ok" if sts <= {"ok", "unknown"} else ("down" if sts == {"down"} else "degraded")
+    return {"status": overall, "providers": out}
 
 
 async def _safe(coro, timeout: float = 5.0) -> dict:

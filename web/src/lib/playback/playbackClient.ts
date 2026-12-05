@@ -92,26 +92,108 @@ export function capabilityProfile(prefs: DevicePrefs): CapabilityProfile {
   };
 }
 
+/** The compact device profile the back end ranks with (api/app/smart.py DeviceProfile; unknown keys ignored). */
+export function deviceProfile(c: CapabilityProfile): Record<string, unknown> {
+  const nav = navigator as Navigator & { connection?: { downlink?: number } };
+  return {
+    maxRes: c.video.maxRes,
+    hdr: c.video.hdr,
+    hevc: c.video.hevc,
+    av1: c.video.av1,
+    ac3: !!c.audio.ac3,
+    eac3: !!c.audio.eac3,
+    dts: !!c.audio.dts,
+    truehd: !!c.audio.truehd,
+    mse: c.mse || c.managedMse,
+    wcodecs: !!c.engine?.webcodecs,
+    cores: c.engine?.cores,
+    memGB: c.engine?.memoryGB ?? undefined,
+    downlinkMbps: nav.connection?.downlink,
+    engine: c.engine ? (c.engine.mme ? "mme" : "legacy") : "auto",
+  };
+}
+
+interface ServerPlan extends Partial<PlanResponse> {
+  candidates?: { hash: string }[];
+}
+
 /** Server-side order for this device, or null (endpoint missing, error, or nothing usable): use the local order. */
 export async function planSources(req: PlanRequest, timeoutMs = 3000): Promise<string[] | null> {
   try {
+    const p = req.capabilities.prefs;
+    const body = {
+      media_type: req.media_type,
+      tmdb_id: req.tmdb_id,
+      season: req.season,
+      episode: req.episode,
+      device: deviceProfile(req.capabilities),
+      prefs: { quality_mode: p.quality, max_resolution: p.maxRes, max_bitrate_mbps: p.maxBitrateMbps, provider_transcoding: p.providerTranscoding },
+      limit: 30,
+    };
     const res = await Promise.race([
-      call("plan", () => post<PlanResponse>("/api/playback/plan", req)),
+      call("plan", () => post<ServerPlan>("/api/playback/plan", body)),
       new Promise<null>((r) => setTimeout(() => r(null), timeoutMs)),
     ]);
-    const list = Array.isArray(res?.ordered) ? res!.ordered.map((o) => (typeof o === "string" ? o : o?.hash)).filter((h): h is string => typeof h === "string") : [];
+    const raw: unknown[] = Array.isArray(res?.candidates) ? res!.candidates : Array.isArray(res?.ordered) ? res!.ordered : [];
+    const list = raw.map((o) => (typeof o === "string" ? o : (o as { hash?: string })?.hash)).filter((h): h is string => typeof h === "string");
     const known = new Set(req.candidates);
-    const ordered = list.filter((h) => known.has(h)); // never play something the SSE list didn't offer
+    const skip = new Set(req.exclude);
+    const ordered = list.filter((h) => known.has(h) && !skip.has(h)); // never play something the SSE list didn't offer
     return ordered.length ? ordered : null;
   } catch {
     return null;
   }
 }
 
-/** Fire-and-forget. Detail is sanitised by the caller (no URLs). */
+// One id per playback session (page view of a title), so the server's ladder can spot loops across reports.
+const sessionId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+const KIND: Partial<Record<FailureReport["error_class"], string>> = {
+  expired: "url_expired",
+  network: "network_interrupt",
+  decode: "decoder_error",
+  unsupported: "unsupported_format",
+  stall: "persistent_buffering",
+  start_timeout: "upstream_failure",
+  no_audio: "missing_audio",
+  overload: "software_decode_overload",
+  unknown: "upstream_failure",
+};
+
+/** Fire-and-forget report to the server (exclusions, admin counters). The client-side ladder decides what to do. */
 export function reportFailure(r: FailureReport): void {
-  if (missing.has("failure")) return;
-  void call("failure", () => post<unknown>("/api/playback/failure", r)).catch(() => undefined);
+  const kind = KIND[r.error_class];
+  if (!kind || missing.has("failure")) return; // "aborted": not a failure
+  const body = {
+    session_id: sessionId,
+    media_type: r.media_type,
+    tmdb_id: r.tmdb_id,
+    season: r.season,
+    episode: r.episode,
+    hash: r.hash,
+    provider: r.provider,
+    kind,
+    position: Math.max(0, r.position || 0),
+    engine: r.mode === "remux" || r.mode === "direct" ? "native" : r.mode === "mme" ? "mme" : undefined,
+    path: r.mode === "hls" ? "provider_transcode" : r.mode === "remux" ? "remux" : r.mode === "direct" ? "native" : undefined,
+  };
+  void call("failure", () => post<unknown>("/api/playback/failure", body)).catch(() => undefined);
+}
+
+const ACTION: Record<string, string> = {
+  recover: "recover_session",
+  refresh: "refresh_url",
+  reconnect: "reconnect",
+  engine: "alt_engine",
+  transcode: "provider_transcode",
+  source: "next_source",
+  quality: "lower_quality",
+};
+
+/** Playback is going again after a recovery step (admin Monitor counter). */
+export function reportRecovered(step: string): void {
+  const action = ACTION[step];
+  if (!action || missing.has("failure")) return;
+  void post<unknown>("/api/playback/recovered", { action }).catch(() => undefined);
 }
 
 export interface PlayArgs {

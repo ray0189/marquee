@@ -17,7 +17,7 @@ import type { ErrorClass, RecoveryStep } from "../lib/playback/contracts";
 import { collect, frameCounts } from "../lib/playback/diagnostics";
 import { cutOf, mapPosition } from "../lib/playback/position";
 import { getPrefs, setPrefs, usePrefs } from "../lib/playback/prefs";
-import { refreshPlay, reportFailure } from "../lib/playback/playbackClient";
+import { refreshPlay, reportFailure, reportRecovered } from "../lib/playback/playbackClient";
 import type { LadderCtx, RecoveryLadder } from "../lib/playback/recovery";
 import type { SourcesApi } from "./PlayerSettings";
 import type { EngineSession } from "@marquee/mme/types";
@@ -126,6 +126,7 @@ export function Player(p: Props) {
   const lastDur = useRef<number | null>(null); // full length of the file that was playing (not a partial transcode)
   const pendingMap = useRef<{ pos: number; fromDur: number | null; fromCut: string } | null>(null);
   const healthyFrom = useRef(0);
+  const pendingRecovery = useRef<string | null>(null); // last recovery step taken, reported once playback is healthy again
   const [native, setNative] = useState<{ label: string; lang: string; selected: boolean }[]>([]);
   const [waited, setWaited] = useState(0);
   const [mismatch, setMismatch] = useState<string | null>(null);
@@ -434,6 +435,7 @@ export function Player(p: Props) {
       return;
     }
     const step = d.step;
+    pendingRecovery.current = step;
     healthyFrom.current = lastPos.current;
     fixes.current = [...fixes.current.slice(-7), `${v.cls}: ${step}`];
     reportFailure({ media_type: pp.type, tmdb_id: pp.id, season: pp.season, episode: pp.episode, hash: pp.hash, mode: mode ?? "start", error_class: v.cls, step, detail: v.detail.replace(/https?:\/\/\S+/g, "[url]"), position: Math.round(placeNow()) });
@@ -872,6 +874,10 @@ export function Player(p: Props) {
                 if (currentTime - healthyFrom.current > 60) {
                   healthyFrom.current = currentTime;
                   p.ladder.onHealthy();
+                  if (pendingRecovery.current) {
+                    reportRecovered(pendingRecovery.current);
+                    pendingRecovery.current = null;
+                  }
                 }
               }
               const d = player.current?.duration ?? 0;

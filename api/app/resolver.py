@@ -245,7 +245,7 @@ async def resolve(meta: dict, season: int | None, episode: int | None, ip: str) 
     if indexers and failed_all and not pool:
         yield {"type": "warning", "message": "All indexers failed to respond"}
     else:
-        await redis.setex(ck, (600 if skipped else 7200) if items else 120, json.dumps({"items": items, "hidden": hidden}))
+        await redis.setex(ck, (min(600, rt.stream_cache_minutes * 60) if skipped else rt.stream_cache_minutes * 60) if items else 120, json.dumps({"items": items, "hidden": hidden}))
     if not ready_sent and items:
         yield _ready(items, "timeout" if skipped else "complete", t0)
     yield {"type": "streams", "final": True, "items": items, "hidden": hidden}

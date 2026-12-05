@@ -122,6 +122,7 @@ export interface FailureReport {
   step: RecoveryStep | "none";
   detail: string; // sanitised, short
   position: number;
+  provider?: string;
 }
 
 /** Classified playback failure (classify.ts). */

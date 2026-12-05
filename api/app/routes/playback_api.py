@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import advanced, devices, limiter, playback, recovery, resolver, smart, tmdb
+from .. import advanced, devices, limiter, metrics, playback, recovery, resolver, smart, tmdb
 from ..deps import LinkInfo, _link_state, require_link
 from ..security import client_ip
 from ..http import client
@@ -228,6 +228,8 @@ async def failure(body: FailureReq, request: Request, link: LinkInfo = Depends(r
         dev = (dev or smart.DeviceProfile()).model_copy(update={"measuredMbps": body.measured_mbps})
     tkey = recovery.title_key(body.media_type, body.tmdb_id, body.season, body.episode)
     await recovery.record(body.kind, tkey, h, body.provider)
+    await metrics.incr("playback.failure")
+    await metrics.incr(f"playback.failure.{body.kind}")
 
     s = await recovery.session(link.id, body.session_id)
     recovery.mark_tried(s, h, body.provider)
@@ -321,3 +323,20 @@ async def refresh(body: RefreshReq, request: Request, link: LinkInfo = Depends(r
         await redis.setex(keys[0], 480, raw)
     return await playback.play(h, body.season, body.episode, body.mode, ip, body.audio_index, body.subtitle_index,
                                link.id, film, link.device_id, name)
+
+
+class RecoveredReq(BaseModel):
+    action: Literal["recover_session", "refresh_url", "reconnect", "alt_engine", "provider_transcode", "next_source",
+                    "next_provider", "lower_quality"]
+
+
+@router.post("/playback/recovered")
+async def recovered(body: RecoveredReq, link: LinkInfo = Depends(require_link)):
+    """The player recovered after a failure (counted for the admin Monitor tab; nothing per-viewer is stored)."""
+    try:
+        await limiter.acquire(redis, f"pbrec:{link.id}", 60, 60_000)
+    except limiter.RateLimited:
+        raise HTTPException(429, {"code": "SLOW_DOWN", "message": "Too many reports"}) from None
+    await metrics.incr("playback.recovered")
+    await metrics.incr(f"playback.recovered.{body.action}")
+    return {"ok": True}
