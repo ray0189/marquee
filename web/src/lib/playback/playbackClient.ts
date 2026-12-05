@@ -97,11 +97,37 @@ export function capabilityProfile(prefs: DevicePrefs): CapabilityProfile {
 }
 
 /** The compact device profile the back end ranks with (api/app/smart.py DeviceProfile; unknown keys ignored). */
+/** The SDK reports per-codec detail ({mse, webcodecs, hardware}, {native, engine}); the server's DeviceProfile wants
+ * flat "the browser plays it natively" flags plus the hardware-decoded list. What MME can decode itself is carried by
+ * `engine` and `wcodecs`, which the server already uses to choose the MME path. */
+export function serverProfile(p: SdkProfile): Record<string, unknown> {
+  const videos = { avc: p.h264, hevc: p.hevc, vp9: p.vp9, av1: p.av1 } as const;
+  return {
+    maxRes: p.maxRes,
+    hdr: p.hdr,
+    dv: p.dv,
+    hevc: !!p.hevc?.mse,
+    av1: !!p.av1?.mse,
+    vp9: !!p.vp9?.mse,
+    ac3: !!p.ac3?.native,
+    eac3: !!p.eac3?.native,
+    dts: !!p.dts?.native,
+    truehd: !!p.truehd?.native,
+    mse: p.mse || p.mms,
+    wcodecs: p.wcodecs,
+    hw: Object.entries(videos).filter(([, v]) => v?.hardware).map(([k]) => k),
+    cores: Math.max(1, Math.min(128, p.cores || 4)),
+    memGB: p.memGB ?? undefined,
+    downlinkMbps: p.downlinkMbps ?? undefined,
+    measuredMbps: p.measuredMbps ?? undefined,
+  };
+}
+
 export function deviceProfile(c: CapabilityProfile): Record<string, unknown> {
   const nav = navigator as Navigator & { connection?: { downlink?: number } };
   const engine = c.engine ? (c.engine.mme ? "mme" : "legacy") : "auto";
-  // The MME SDK's measured profile (MediaCapabilities, WebCodecs, MSE probes) when it's ready; same field names.
-  if (sdkProfile) return { ...(sdkProfile as unknown as Record<string, unknown>), engine };
+  // The MME SDK's measured profile (MediaCapabilities, WebCodecs, MSE probes) when it's ready.
+  if (sdkProfile) return { ...serverProfile(sdkProfile), engine };
   return {
     maxRes: c.video.maxRes,
     hdr: c.video.hdr,

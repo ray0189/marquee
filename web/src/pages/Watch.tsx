@@ -1,5 +1,5 @@
 import { ArrowLeft, ListVideo, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Navigate, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { Player } from "../components/Player";
@@ -68,7 +68,6 @@ export default function Watch() {
   // so far is cached and plays here without the provider's transcode, start almost at once; otherwise give slower
   // indexers up to 4 s, since early results are often not the best ones. When the back end offers a plan
   // (POST /api/playback/plan) it orders the candidates for this device's capability profile.
-  const picking = useRef(false);
   useEffect(() => {
     if (hash || !ordered.length || !prefs.autoSource) return;
     const top = ordered[0];
@@ -76,9 +75,9 @@ export default function Watch() {
     const wait = streams.final ? 0 : sure ? 1200 : 4000;
     let cancelled = false;
     const t = setTimeout(async () => {
-      if (picking.current) return;
-      picking.current = true;
-      try {
+      // No "already picking" guard: a re-run (more sources arrived) cancels this one, and a guard would then make
+      // the re-run give up too, leaving the page on "Finding the best source" for good.
+      {
         const ex = excludedSources();
         const local = nextSource(ordered, null, ex) ?? ordered[0];
         const server = await planSources({
@@ -93,8 +92,6 @@ export default function Watch() {
         if (cancelled) return;
         const chosen = server?.find((h) => !ex.has(h.toLowerCase())) ?? local.hash;
         setSp((q) => (q.get("h") ? q : new URLSearchParams({ ...Object.fromEntries(q), h: chosen })), { replace: true });
-      } finally {
-        picking.current = false;
       }
     }, wait);
     return () => {
@@ -173,7 +170,7 @@ export default function Watch() {
   const back = useBack(`/title/${mt}/${tid}`);
   const listState = { ...streams, items: ordered };
   return (
-    <div className="fixed inset-0 overflow-hidden bg-black">
+    <div className="fixed inset-0 overflow-hidden bg-black [overflow:clip]">
       <main className="h-full w-full">
         {hash && meta && resume !== null ? (
           <Player

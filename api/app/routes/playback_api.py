@@ -137,7 +137,7 @@ class TitleRef(BaseModel):
 
 
 class PlanReq(TitleRef):
-    device: smart.DeviceProfile | None = None
+    device: smart.LenientProfile = None
     prefs: smart.PrefsOverride | None = None
     limit: int = Field(20, ge=1, le=100)
 
@@ -210,7 +210,7 @@ class FailureReq(TitleRef):
     engine: Literal["mme", "legacy", "native"] | None = None
     path: Literal["native", "remux", "mme_webcodecs", "mme_wasm", "provider_transcode"] | None = None
     measured_mbps: float | None = Field(None, ge=0, le=100000)
-    device: smart.DeviceProfile | None = None
+    device: smart.LenientProfile = None
 
 
 @router.post("/playback/failure")

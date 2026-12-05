@@ -25,9 +25,9 @@ from __future__ import annotations
 import base64
 import json
 import re
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from .language import is_english
 from .release import Release, parse
@@ -67,6 +67,20 @@ class DeviceProfile(BaseModel):
         if self.downlinkMbps:
             return self.downlinkMbps * 0.8  # downlink is an optimistic estimate (and capped at 10 by Chrome)
         return None
+
+
+def _lenient(v: Any) -> DeviceProfile | None:
+    """A device profile in a request body is a hint: one that doesn't validate (an older or newer client) is ignored
+    rather than failing the whole request, the same as parse_profile does for the header."""
+    if v is None or isinstance(v, DeviceProfile):
+        return v
+    try:
+        return DeviceProfile(**v) if isinstance(v, dict) else None
+    except ValidationError:
+        return None
+
+
+LenientProfile = Annotated[DeviceProfile | None, BeforeValidator(_lenient)]
 
 
 def parse_profile(raw: str | None) -> DeviceProfile | None:

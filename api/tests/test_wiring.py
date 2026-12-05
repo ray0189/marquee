@@ -41,3 +41,15 @@ async def test_recovered_counter_requires_session_and_counts():
 
     c = await metrics.counters()
     assert c["playback.recovered"]["total"] == 1 and c["playback.recovered.refresh_url"]["last_24h"] == 1
+
+
+def test_body_device_profile_is_a_hint_not_a_requirement():
+    """A profile shaped like the MME SDK's nested one (seen in the browser) must not 422 the plan request."""
+    from app.routes.playback_api import PlanReq
+
+    nested = {"maxRes": 1080, "hevc": {"mse": True, "webcodecs": True, "hardware": True, "smooth": True},
+              "ac3": {"native": False, "engine": True}}
+    r = PlanReq(media_type="movie", tmdb_id=1, device=nested)
+    assert r.device is None
+    ok = PlanReq(media_type="movie", tmdb_id=1, device={"maxRes": 2160, "hevc": True, "hw": ["hevc"]})
+    assert ok.device and ok.device.maxRes == 2160 and ok.device.hevc

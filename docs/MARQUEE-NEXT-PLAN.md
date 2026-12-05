@@ -159,6 +159,15 @@ Verified:
   Not tested: "Check public address" (needs a real domain), Cloudflare Access service token.
 - Version strings: the alpha was tagged `v0.2.0-alpha.1` while the code still said `0.1.0-alpha.2`; now `0.2.0-alpha.2`.
 
+- **Player UI against mocks (real media, Chrome)**: invite → watch → auto-pick → MME remux of AC-3 5.1 plays; settings
+  cog (Source/Quality/Audio/Subtitles/Speed/Engine/Info) works. Found and fixed: (1) the SDK capability profile was
+  sent in its nested shape, so `/api/playback/plan` returned 422 (now mapped by `serverProfile`, and the server
+  ignores a malformed profile instead of failing); (2) an auto-pick race could leave the page on "Finding the best
+  source" forever; (3) the hidden Sources drawer let the player scroll sideways when a submenu took focus.
+- e2e harness (`tests/e2e/run_e2e.py`): 63/63 after updating it for Phase 1 source authorisation and URL-token scope.
+- Admin UI: every tab renders without script errors; Advanced validates ranges client-side and saves.
+- Deploy and rollback steps: docs/DEPLOYMENT.md.
+
 Not yet done / not verified:
 - Real provider accounts; Safari/Firefox; mobile devices.
 - Codec (FFmpeg/libav) rebuild for the changes listed in `mme/codecs/README.md`.

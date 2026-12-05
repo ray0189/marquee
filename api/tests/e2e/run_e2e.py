@@ -53,7 +53,9 @@ def main() -> int:
         "PUBLIC_WATCH_URL": API,
     }
     (ROOT / "e2e.db").unlink(missing_ok=True)
-    subprocess.run(["redis-cli", "-n", "14", "flushdb"], check=True, capture_output=True)
+    import redis  # the API's own client library; no redis-cli needed
+
+    redis.Redis.from_url("redis://localhost:6379/14").flushdb()
     procs = [
         subprocess.Popen([sys.executable, "-m", "uvicorn", "tests.e2e.mock_services:app", "--port", "9100", "--log-level", "warning"], cwd=ROOT, env=env),
         subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8100", "--log-level", "warning"], cwd=ROOT, env=env),
@@ -104,7 +106,8 @@ def run() -> None:
     check("session header works without a cookie", nc.get("/api/me", headers={"X-MQ-Session": sess}).json() == {"label": "Sami"})
     check("long-lived session is refused in a URL", nc.get("/api/me", params={"mq_s": sess}).status_code == 401)
     ut = nc.get("/api/url-token", headers={"X-MQ-Session": sess}).json()["token"]
-    check("short-lived URL token works (EventSource/<track>)", nc.get("/api/me", params={"mq_t": ut}).status_code == 200)
+    check("URL token is refused outside streams/subtitles", nc.get("/api/me", params={"mq_t": ut}).status_code == 401)
+    check("short-lived URL token works (EventSource/<track>)", nc.get("/api/subs/vtt", params={"mq_t": ut}).status_code != 401)
     check("URL token is not the session", ut != sess)
     check("garbage session rejected", nc.get("/api/me", headers={"X-MQ-Session": "nope"}).status_code == 401)
     check("media proxy needs a valid signed handle, not a cookie", nc.get("/api/media/forged").status_code == 404)
@@ -145,7 +148,7 @@ def run() -> None:
     print("library index + owned")
     sy = c.post("/api/admin/library/sync", headers=ADMIN).json()
     check("library sync indexes the mock library", sy.get("items") == 1, str(sy))
-    from_redis = subprocess.run(["redis-cli", "-n", "14", "flushdb"], capture_output=True)
+    __import__("redis").Redis.from_url("redis://localhost:6379/14").flushdb()
     c.post("/api/admin/library/sync", headers=ADMIN)  # restore index after the flush
     events3, _, _ = sse(c, "/api/streams/movie/603")
     top = final_items(events3)["items"][0]
@@ -162,7 +165,8 @@ def run() -> None:
     check("hints parsed from file name", pj["hints"]["container"] == "mkv" and pj["hints"]["codec"] == "avc")
     h = c.post("/api/play", json={"media_type": "movie", "tmdb_id": 603, "hash": H_B, "mode": "hls", "audio_index": 1}).json()
     check("hls play returns manifest + audio tracks", h["url"].endswith("playlist.m3u8") and "a1" in h["url"] and len(h["audios"]) == 2, str(h)[:200])
-    check("uncached source -> 409 NOT_CACHED", c.post("/api/play", json={"media_type": "movie", "tmdb_id": 603, "hash": H_C}).json()["detail"]["code"] == "NOT_CACHED")
+    # The uncached release is hidden from the list, so it was never offered: the server refuses it outright.
+    check("unlisted (uncached) source -> 403 SOURCE_UNKNOWN", c.post("/api/play", json={"media_type": "movie", "tmdb_id": 603, "hash": H_C}).json()["detail"]["code"] == "SOURCE_UNKNOWN")
     check("bad hash rejected by validation", c.post("/api/play", json={"media_type": "movie", "tmdb_id": 603, "hash": "zz"}).status_code == 422)
 
     print("resolver + play (season pack)")
@@ -173,10 +177,12 @@ def run() -> None:
     pk = c.post("/api/play", json={"media_type": "tv", "tmdb_id": 1399, "hash": H_PACK, "season": 1, "episode": 5}).json()
     check("pack added with multipart/form-data", stat()["createtorrent"] == c0 + 1 and "multipart/form-data" in (stat()["create_content_type"] or ""), str(stat()["create_content_type"]))
     check("picks S01E05, not the sample or E1/E10", pk.get("file", {}).get("name") == "Sample.Show.S01E05.1080p.WEB-DL.mkv", str(pk)[:300])
+    sse(c, "/api/streams/tv/1399", params={"season": 1, "episode": 10})  # the watch page lists sources first
     pk10 = c.post("/api/play", json={"media_type": "tv", "tmdb_id": 1399, "hash": H_PACK, "season": 1, "episode": 10}).json()
     check("E10 resolves to E10", pk10.get("file", {}).get("name", "").endswith("S01E10.1080p.WEB-DL.mkv"), str(pk10)[:300])
     c1 = stat()["createtorrent"]
     check("pack not re-added on second play", c1 == c0 + 1)
+    sse(c, "/api/streams/tv/1399", params={"season": 1, "episode": 99})
     miss = c.post("/api/play", json={"media_type": "tv", "tmdb_id": 1399, "hash": H_PACK, "season": 1, "episode": 99})
     check("missing episode -> FILE_NOT_FOUND, never a wrong file", miss.status_code == 404 and miss.json()["detail"]["code"] == "FILE_NOT_FOUND", miss.text[:150])
 

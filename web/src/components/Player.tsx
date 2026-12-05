@@ -714,7 +714,7 @@ export function Player(p: Props) {
 
   return (
     <div className="h-full w-full">
-      <div className="player relative h-full w-full overflow-hidden bg-black">
+      <div className="player relative h-full w-full overflow-hidden bg-black [overflow:clip]">
         {ready && !error && (
           <MediaPlayer
             ref={player}
