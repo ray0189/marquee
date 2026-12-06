@@ -69,8 +69,8 @@ export default function Home() {
           </Row>
         )}
         {data
-          ? data.rows.map((r) => (
-              <Row key={r.title} title={r.title} more={r.more}>
+          ? data.rows.map((r, index) => (
+              <Row key={r.title} title={r.title} more={r.more} defer={index > 1}>
                 {r.items.map((it) => (
                   <PosterCard key={it.type + it.id} item={it} className="w-[118px] sm:w-36 md:w-44" />
                 ))}
