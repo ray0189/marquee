@@ -179,3 +179,17 @@ img[data-fade][data-loaded] {
 @media (prefers-reduced-motion: reduce) {
   img[data-fade] { opacity: 1; transition: none; }
 }
+
+/* UI accessibility and interaction refinements. */
+button, a { touch-action: manipulation; }
+:where(a, button, input, select, textarea):focus-visible {
+  outline: 2px solid #9b8cff;
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .snap-row { scroll-behavior: auto !important; }
+  .row-reveal, .skeleton::before { animation: none !important; }
+  .group:focus-visible > div, .group:hover > div, .group:active > div {
+    transition-duration: 0ms;
+  }
+}
