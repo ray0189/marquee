@@ -7,12 +7,13 @@ import { fadeIn } from "../lib/fade";
 
 export function PosterCard({ item, className = "" }: { item: Card; className?: string }) {
   const src = img(item.poster, "w342");
-  const [bad, setBad] = useState(false);
+  const [failedSource, setFailedSource] = useState<string | null>(null);
+  const bad = failedSource === src;
   return (
     <Link to={`/title/${item.type}/${item.id}`} className={`group block shrink-0 snap-start outline-none ${className}`} title={item.title}>
       <div className="relative aspect-[2/3] overflow-hidden rounded-2xl bg-ink-800 ring-1 ring-white/[0.07] transition duration-500 ease-out-expo group-hover:scale-[1.035] group-hover:shadow-glow group-focus-visible:shadow-glow group-active:scale-[.98]">
         {src && !bad ? (
-          <img data-fade onLoad={fadeIn} src={src} alt="" loading="lazy" decoding="async" onError={() => setBad(true)} className="h-full w-full object-cover" />
+          <img data-fade onLoad={fadeIn} src={src} alt="" loading="lazy" decoding="async" onError={() => setFailedSource(src)} className="h-full w-full object-cover" />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-ink-700 to-ink-900 p-3 text-center">
             <span className="text-sm font-bold leading-tight text-bone-dim">{item.title}</span>
@@ -20,7 +21,7 @@ export function PosterCard({ item, className = "" }: { item: Card; className?: s
           </div>
         )}
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 transition duration-300 group-hover:opacity-100 group-focus-visible:opacity-100" />
-        <span className="pointer-events-none absolute bottom-3 left-1/2 flex h-10 w-10 -translate-x-1/2 translate-y-2 items-center justify-center rounded-full bg-white text-black opacity-0 shadow-lift transition duration-300 group-hover:translate-y-0 group-hover:opacity-100">
+        <span className="pointer-events-none absolute bottom-3 left-1/2 flex h-10 w-10 -translate-x-1/2 translate-y-2 items-center justify-center rounded-full bg-white text-black opacity-0 shadow-lift transition duration-300 group-hover:translate-y-0 group-hover:opacity-100 group-focus-visible:translate-y-0 group-focus-visible:opacity-100">
           <Play size={16} className="fill-current" />
         </span>
         {item.rating > 0 && (
